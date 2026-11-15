@@ -1667,9 +1667,48 @@ task needs:
 
 This is the same single-responsibility instinct from Module 1, applied to *data* instead of *tasks*.
 A worker that receives only its slice can't accidentally act on fields that aren't its business, and
-its prompt stays small. The module lists four mechanisms for the handoff — direct function arguments,
-a message object, a shared state dictionary managed by the framework (graph-based systems), or
-straight into a tool call — and every lab so far has used the third.
+its prompt stays small.
+
+### Four mechanisms for the handoff
+
+The module names four ways the orchestrator can actually get context to a worker. They differ in
+*where the data lives* and *who is responsible for reading it*:
+
+| Mechanism | How it works | Who reads it | Trade-off |
+|---|---|---|---|
+| **Direct function arguments** | the orchestrator calls the worker with the slice as parameters: `inventory_agent(product_id="PROD_A", quantity=10)` | the worker, from its own signature | most explicit and testable — the signature *is* the contract. Doesn't scale to many fields or many workers |
+| **A message object** | the slice is bundled into a structured envelope — a dataclass, a dict with a schema, a Pydantic model — and the worker receives the envelope | the worker, by unpacking the envelope | one argument carries everything; the envelope's schema documents the contract and can be validated. Workers must agree on the envelope type |
+| **A shared state dictionary / object** | the orchestrator and all workers read from and write to one state object the framework owns. In graph-based frameworks (LangGraph, Strands graphs), each node receives the state, mutates its slice, and passes it on | each worker pulls what it needs from the shared object | zero plumbing between steps — any worker can see anything. Which is also the risk: nothing *stops* a worker reading or clobbering fields that aren't its business |
+| **Straight into a tool call** | the orchestrator *is* an agent, and it invokes workers as tools; the context travels as the tool-call arguments the LLM generates | the worker tool, from its parameters | the orchestrating LLM decides what to pass. Flexible, but you've handed context-routing to a model rather than code |
+
+The first and fourth look alike — both are "arguments" — but the difference is *who decides the
+arguments*. In the first, the orchestrator's Python code decides deterministically. In the fourth, an
+LLM decides as part of generating a tool call. That is exactly the deterministic-vs-probabilistic
+line Module 4 drew around routing, now drawn around data flow.
+
+**Which one have the labs actually used?** Mostly a *hybrid* of the first and third, and it's worth
+being precise because the pattern recurs:
+
+- The **shared dictionary** (`_tool_results`, `classification_cache`, `workflow_state`,
+  `security_cache` et al.) is how data flows **out of a worker back to the orchestrator** — the
+  tool writes, the coordinator reads. That's mechanism three.
+- But the flow **into a worker** has been **the prompt string**, not the shared dict. The
+  orchestrator formats the slice into natural language —
+  `f"Book an appointment for patient_id={patient['patient_id']} with urgency_level={urgency_level}"` —
+  and the worker's LLM reads it and passes the values on to its tool as arguments. That's closest to
+  mechanism four: the context reaches the tool as *tool-call arguments the model generated*, with the
+  prompt as the carrier.
+
+So the labs are asymmetric: **deterministic dict on the way out, LLM-mediated prompt on the way in.**
+The way-in half is the weaker link — it depends on the model correctly extracting `urgency_level` from
+the prompt and putting it in the right tool argument, which is why every system prompt in the course
+spells out exactly which tool to call with which value. The order-processing example in this module
+is implicitly arguing for tightening that: pass the slice as structured arguments (mechanism one or
+two), not as prose for the model to re-parse.
+
+The module lists these as framework-dependent choices, and that's true — but the dimension to decide on
+is the same every time: *how much do you want a model, rather than code, deciding what context a
+worker sees?*
 
 ## Handling failure: five strategies, one level up from tool errors
 
