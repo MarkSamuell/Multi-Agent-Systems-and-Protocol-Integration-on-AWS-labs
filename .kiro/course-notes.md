@@ -2481,3 +2481,377 @@ memory half is a dict.
 3. **Showing the cleanup is not the same as triggering it.** The exercise scripts the recovery call;
    nothing detects the need for it. Real systems need the detection step — check state after the
    parallel phase, decide, then compensate.
+
+# Module 7: The Saga Pattern
+
+## Why you can't just use a transaction
+
+Module 6 ended on compensating actions: if step 1 *charge card* succeeds and step 2 *provision
+service* fails, you must undo step 1. This module builds the full machinery for that. The reason it
+needs machinery at all is the thing to understand first.
+
+A database transaction gives you **atomicity** — either every write commits or none does — because
+one database controls all the writes and can roll them back together. A multi-agent workflow calling a
+flight API, a hotel API, and a car-rental API has **no such controller**. Each booking commits
+independently, in a system you don't own, the moment the call returns. There is no "undo all three."
+If the car booking fails after the flight and hotel are confirmed, the flight and hotel are *still
+booked*, and the only way to get back to a consistent state is to **go and cancel them** — as separate,
+forward-moving operations.
+
+That is a **saga**: a sequence of local transactions, each with a paired **compensating action** that
+logically undoes it. Forward execution runs the steps in order. On failure, compensation runs the undo
+actions for every step that had already completed — **in reverse order**. The result is *eventual*
+consistency rather than atomic consistency: the system passes through inconsistent intermediate states
+(flight booked, hotel booked, car failed, nothing cancelled yet) and converges to a consistent one.
+
+```
+  FORWARD                         ON FAILURE AT STEP 3
+  ───────                         ────────────────────
+  1. book_flight   ✓              compensate completed steps, REVERSED:
+  2. book_hotel    ✓                 2. cancel_hotel
+  3. book_car      ✗  ──────────►    1. cancel_flight
+                                   (step 3 never completed → nothing to undo)
+```
+
+## The machinery: five pieces
+
+The demo (`lab_7/Demo/travel_booking_saga.py`) builds all of these; the exercise reuses them with one
+structural change. Each solves a specific failure that the previous piece leaves open.
+
+| Piece | The failure it prevents | How |
+|---|---|---|
+| **State machine in DynamoDB** | the orchestrator crashes mid-saga and nobody knows what was booked | every step's status (`pending → executing → completed → compensating → compensated`) is persisted *before* and *after* each action; a restarted orchestrator reads it and resumes |
+| **Reverse-order compensation** | undoing things in the wrong order creates new inconsistency | compensate the most recently completed step first, walking backward |
+| **Distributed lock** | two orchestrators (e.g. one crashed, one restarted) both compensate the same saga → double cancellations, double refunds | a conditional write on a `locked` field: only one process can flip it from `False` to `True` |
+| **Barrier counter** | the saga is marked `failed` while compensations are still running, or after one silently didn't finish | an atomic counter; the saga resolves only when `done == needed` |
+| **Idempotent compensations** | a crash between "cancel the booking" and "record that we cancelled" causes a re-run to cancel twice | compensation must be safe to call twice — the demo *names* this and admits it only partly delivers it |
+
+### The state record
+
+`create_saga` writes the record that everything else reads and updates:
+
+``` Python
+record = {
+    "saga_id": saga_id,
+    "steps": [
+        {"name": "flight", "status": "pending", "booking_ref": None, "compensation_ref": None},
+        {"name": "hotel",  "status": "pending", "booking_ref": None, "compensation_ref": None},
+        {"name": "car",    "status": "pending", "booking_ref": None, "compensation_ref": None},
+    ],
+    "current_phase": 0,
+    "overall_status": "in_progress",
+    "locked": False,
+}
+```
+
+Each step carries both a `booking_ref` (the forward action's receipt) and a `compensation_ref` (the
+cancellation's receipt). **This record is the source of truth for the saga.** The orchestrator doesn't
+keep state in Python variables between steps; it writes to DynamoDB before an action and reads back
+after. That's what makes crash recovery possible — the truth is in the table, not in a process that
+may have died.
+
+### The distributed lock: `acquire_lock`
+
+``` Python
+def acquire_lock(saga_id: str) -> bool:
+    try:
+        saga_table.update_item(
+            Key={"saga_id": saga_id},
+            UpdateExpression="SET locked = :true_val",
+            ConditionExpression="locked = :false_val",            # only if currently False
+            ExpressionAttributeValues={":true_val": True, ":false_val": False},
+        )
+        return True
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return False                                           # someone else holds it
+        raise
+```
+
+This is Module 6's conditional write doing a different job. There, the condition was `version = :v`
+to detect a lost update. Here it's `locked = False` to **claim exclusive access**: set it to `True`,
+but only if it's currently `False`. If two orchestrators race, DynamoDB serialises them — exactly one
+sees `False` and wins; the other gets `ConditionalCheckFailedException` and backs off. No lock server,
+no leases, just a conditional write on the record itself.
+
+Why it matters here specifically: compensation **moves money**. Cancelling a flight twice might be
+harmless; refunding it twice is not. The lock is what guarantees a crashed-and-restarted orchestrator
+and a still-running one don't both walk the compensation list.
+
+### The barrier: `initialize_barrier` + `increment_barrier`
+
+``` Python
+def initialize_barrier(saga_id: str, needed: int):
+    saga_table.update_item(
+        Key={"saga_id": saga_id},
+        UpdateExpression="SET compensations_needed = :n, compensations_done = :z",
+        ExpressionAttributeValues={":n": needed, ":z": 0},
+    )
+
+def increment_barrier(saga_id: str) -> tuple[int, int]:
+    response = saga_table.update_item(
+        Key={"saga_id": saga_id},
+        UpdateExpression="ADD compensations_done :one",            # atomic increment
+        ExpressionAttributeValues={":one": 1},
+        ReturnValues="ALL_NEW",
+    )
+    attrs = from_dynamo(response["Attributes"])
+    return int(attrs["compensations_done"]), int(attrs["compensations_needed"])
+```
+
+**`ADD` is the whole point.** `ADD compensations_done :one` tells DynamoDB to increment the stored value
+server-side, atomically. Contrast with the alternative — read the counter, add one in Python, write it
+back — which is a read-modify-write with a gap, and two compensators finishing at the same instant
+would both read `1`, both write `2`, and one increment would be lost. `ADD` has no gap. Two concurrent
+`ADD`s produce `3`, always. This is a DynamoDB primitive doing what Module 6 needed a version-and-retry
+loop to achieve, because incrementing a number is simple enough to have a dedicated atomic operation.
+
+The barrier's job: **the saga is only allowed to resolve to `failed` when `done == needed`.** If one
+compensation throws, `done` stays short, the status stays `compensating`, and an operator has to look.
+Without the barrier, the orchestrator would mark the saga `failed` as soon as it finished *trying* —
+whether or not every cancellation actually went through.
+
+### The orchestrator: `run_saga`
+
+The forward phase, abbreviated:
+
+``` Python
+for agent_config in agents_config:                   # flight, hotel, car — in order
+    idx = agent_config["index"]
+    update_step(saga_id, idx, {"status": "executing"})          # persist BEFORE
+    run_agent_with_retry(agent_config["builder"], agent_config["prompt"])
+    saga = get_saga(saga_id)
+    if saga["steps"][idx]["status"] == "failed":                # read result from the STATE MACHINE
+        failed_step = idx
+        break
+```
+
+Note how failure is detected: **the orchestrator reads the step status back from DynamoDB**, not from
+the agent's return value. The tool wrote `status: "failed"` into the record; the orchestrator checks the
+record. This is the same "tool writes, orchestrator reads" discipline as every prior module, now with
+DynamoDB as the shared dict — and it's also what makes the record authoritative for crash recovery.
+
+The compensation phase:
+
+``` Python
+if not acquire_lock(saga_id):                         # 1. claim exclusive access
+    return
+
+completed_steps = [(i, s) for i, s in enumerate(saga["steps"]) if s["status"] == "completed"]
+completed_steps.reverse()                             # 2. REVERSE order
+initialize_barrier(saga_id, needed=len(completed_steps))   # 3. set the target
+
+for idx, step in completed_steps:
+    update_step(saga_id, idx, {"status": "compensating"})
+    run_agent_with_retry(compensation_builders[step["name"]], ...)    # 4. cancel it
+    done, needed = increment_barrier(saga_id)         # 5. count it
+
+release_lock(saga_id)
+if done == needed and needed > 0:                     # 6. only now resolve
+    set overall_status = "failed"
+else:
+    leave as "compensating" — operator review
+```
+
+Only steps with `status == "completed"` get compensated. The step that *failed* never completed, so
+there's nothing to undo for it — SAGA-003's hotel failure means only the flight gets cancelled.
+
+### One builder, two modes
+
+Each agent builder takes a `cancel_mode` flag and returns a *different agent* depending on it — a
+different system prompt and a different tool:
+
+``` Python
+def build_flight_agent(flight_data, saga_id, cancel_mode=False) -> Agent:
+    if cancel_mode:
+        @tool
+        def cancel_flight(saga_id: str) -> str:     # the compensating action
+            update_step(saga_id, 0, {"status": "compensated", "compensation_ref": cancel_ref})
+            ...
+        return Agent(model=model, system_prompt=cancel_prompt, tools=[cancel_flight])
+    else:
+        @tool
+        def book_flight(saga_id: str) -> str:       # the forward action
+            update_step(saga_id, 0, {"status": "completed", "booking_ref": booking_ref})
+            ...
+        return Agent(model=model, system_prompt=book_prompt, tools=[book_flight])
+```
+
+So "the flight agent" is really two agents sharing a builder — one that books, one that cancels. The
+forward/compensating pair is encoded as a mode switch, which keeps them next to each other in the code
+and makes it hard to add a forward action without its undo.
+
+## The three demo scenarios
+
+| Saga | Customer | `simulate_failure` | Forward result | Compensation |
+|---|---|---|---|---|
+| SAGA-001 | Alice, NYC → Paris | `None` | flight ✓ hotel ✓ car ✓ | none; `overall_status: completed` |
+| SAGA-002 | Bob, LAX → Tokyo | `"car"` | flight ✓ hotel ✓ **car ✗** | hotel cancelled, then flight; barrier 2/2; refund = $1200 + $2100 |
+| SAGA-003 | Carol, ORD → London | `"hotel"` | flight ✓ **hotel ✗** | flight cancelled only; barrier 1/1; refund = $5500 |
+
+SAGA-002 and SAGA-003 together show the two things reverse-order compensation gets right: it only
+touches steps that completed, and it walks them backward. In SAGA-003 the hotel was never booked, so
+nothing is refunded for it.
+
+## What the lesson doesn't say: `update_step` is unlocked
+
+This is the most important thing in this module's notes, and it is **not in the course**. Here is
+`update_step`, which every forward and compensating tool calls to record its result — identical in the
+demo and the exercise:
+
+``` Python
+def update_step(saga_id: str, step_index: int, updates: dict) -> dict:
+    response = saga_table.get_item(Key={"saga_id": saga_id})
+    saga = from_dynamo(response.get("Item"))
+    saga["steps"][step_index].update(updates)
+    saga_table.put_item(Item=to_dynamo(saga))           # ← no ConditionExpression
+    return saga
+```
+
+Read it against Module 6. This is `get_item` → mutate locally → `put_item` of the **whole record**, with
+**no version check**. It is the exact lost-update shape that Module 6 spent an entire module teaching
+you to prevent with `ConditionExpression="version = :expected_ver"`. Two concurrent `update_step` calls
+on the same saga would race: whichever `put_item` lands second erases the other's write.
+
+**Why it doesn't bite in the demo:** every write to a given saga is sequential. Forward steps run one
+at a time. Compensations run one at a time, under the lock. No two tools ever write the same saga
+record concurrently, so the race never happens. The saga lock protects against *two orchestrators*;
+the sequential loop protects against *two tools* — and both protections are structural, not enforced
+by `update_step` itself.
+
+**Why it matters:** the exercise is about to argue that its design "opens the door to parallel
+compensation." Open that door — run `release_items` and `refund_card` concurrently — and the two tools'
+`update_step` calls race on the same record. One of them loses its `status: "compensated"` write.
+Meanwhile the barrier counter (which *does* use atomic `ADD`) happily reaches 2/2, the saga resolves to
+`failed`, and the record shows one step still `compensating` with no `compensation_ref`. The barrier
+would be telling the truth about *how many compensations ran*, and the step list would be lying about
+*which ones*. The atomic barrier was built to survive concurrency; the step updates were not.
+
+> **Note:** the fix is the one Module 6 taught — add a `version` field to the saga record, bump it in
+> `update_step`, and condition the `put_item` on it. Or use `update_item` with a `SET steps[idx].status
+> = :s` expression, which touches one path and can't clobber siblings. Either way: **the saga lock and
+> the atomic barrier are not substitutes for versioned step writes.** They solve different problems.
+
+## The exercise: e-commerce checkout, with one structural change
+
+Exercise file: `lab_7/ecommerce_checkout_saga.py`. Table: `lesson-07-saga-checkout-saga`, partition key
+`checkout_id`, from `lab_7/stack.yaml`. Three agents with forward/compensating pairs:
+
+| Agent | Forward | Compensating |
+|---|---|---|
+| InventoryAgent | `reserve_items` | `release_items` |
+| PaymentAgent | `charge_card` | `refund_card` |
+| ShippingAgent | `schedule_delivery` | `cancel_delivery` |
+
+Three checkouts: CHECKOUT-001 succeeds end to end; CHECKOUT-002's payment fails (one compensation:
+release inventory, no refund because the card was never charged); CHECKOUT-003's shipping fails (two
+compensations, reverse order: refund the card, then release inventory).
+
+### The structural change: tools own their barrier increment
+
+In the demo, the **orchestrator** calls `increment_barrier` after each compensation agent returns. In
+the exercise, each **compensation tool** calls it itself, as the last thing it does:
+
+``` Python
+@tool
+def release_items(checkout_id: str) -> str:
+    # ... release the inventory, update_step to "compensated" ...
+    completed, needed = increment_barrier(checkout_id)      # ← inside the tool
+    return json.dumps({...})
+```
+
+Same for `refund_card` and `cancel_delivery`. The orchestrator's compensation loop no longer touches
+the barrier; after the loop it just reads `compensations_completed` and `compensations_needed` off the
+record and compares them.
+
+The exercise also moves `compensations_needed` and `compensations_completed` into `create_saga`,
+initialised to `0`, instead of adding them later via `initialize_barrier`. The barrier fields exist from
+the saga's first write, so they're always readable and there's no "barrier not yet initialised" state.
+
+**Why this is cleaner:** each compensation is now self-contained — it does its work *and* reports
+completion in one tool execution. The orchestrator doesn't need to know how many things a compensation
+does internally; it just counts arrivals. And because `increment_barrier` uses atomic `ADD`, two tools
+finishing simultaneously would each increment correctly. **That** is the property the narration means by
+"opens the door to parallel compensation": the *counting* would survive concurrency.
+
+### But the door is not walked through — and shouldn't be, yet
+
+Two things to be precise about, both verifiable in the file.
+
+**Compensation is still a sequential `for` loop.** The exercise's orchestrator runs
+`for idx, step in completed_steps: run_agent_with_retry(...)` exactly as the demo does. No
+`ThreadPoolExecutor`, no concurrent compensation. The narration's "you could run compensations in
+parallel safely" describes a capability the barrier design *permits*, not something the code *does*.
+The exercise runs one compensation at a time.
+
+**And it's a good thing it does**, because of the `update_step` problem above. The barrier is
+parallel-safe; the step writes are not. Parallelising compensation as the exercise stands would produce
+a correct barrier count and a corrupted step list. The structural change made *half* of the design
+concurrency-safe. The claim that it enables parallel compensation is true of the barrier and false of
+the saga as a whole.
+
+> **Note:** there's also a reason *not* to parallelise compensation even once the writes are fixed. The
+> whole point of reverse order is that some undos depend on others having happened first — you cancel
+> the delivery before you refund, because a refund with a live delivery scheduled is its own
+> inconsistency. Parallel compensation throws away the ordering guarantee that reverse-order
+> compensation exists to provide. It's safe only when the compensations are genuinely independent,
+> which is a Module 3 dependency analysis, not a given.
+
+## Idempotency: named, not delivered
+
+The demo's code has a long comment on this, and it's honest about the gap:
+
+> *"Compensating transactions must be idempotent — running cancel_flight twice against the same
+> booking must NOT refund twice... The demo relies on the local state machine (status transitions to
+> 'compensating' first), but that's the weakest form — real services need end-to-end idempotency tokens
+> because the orchestrator can crash between the downstream call and the local state update."*
+
+Trace the crash it describes. The orchestrator calls `cancel_flight`. The (simulated) airline cancels
+and refunds. Then the process dies *before* `update_step` writes `status: "compensated"`. A restarted
+orchestrator reads the record, sees `status: "compensating"`, and calls `cancel_flight` again. The
+airline refunds again. The local state machine couldn't prevent it, because the local state was never
+updated.
+
+The real fix is a **compensation reference the downstream service de-duplicates**: generate
+`f"cancel-{saga_id}-{step_idx}"` *before* calling the airline, pass it with the request, and the airline
+treats a second request with the same reference as a no-op. The demo generates `cancel_ref` but only
+*records* it — nothing downstream checks it, because there is no downstream. The state machine makes
+the saga **crash-recoverable** (you can resume); idempotency tokens are what make resumption **safe**
+(resuming doesn't double-act). The demo has the first and names the second.
+
+## Six things to carry forward
+
+1. **Sagas trade atomicity for compensability.** You can't roll back across services you don't control.
+   You can only go and undo. Every forward action needs a paired undo, designed at the same time.
+2. **Compensate in reverse, and only what completed.** The failed step never happened; don't undo it.
+   Everything before it did; undo those, most recent first.
+3. **Persist state before and after every action.** The DynamoDB record is the saga's truth. A crashed
+   orchestrator that kept state in variables has lost the saga; one that kept it in the table can resume.
+4. **A conditional write is a lock when the condition is `locked = False`.** Same primitive as Module
+   6's version check, different job: exclusive access instead of lost-update detection.
+5. **`ADD` is atomic; read-modify-write is not.** For counters, let DynamoDB do the arithmetic. The
+   barrier is parallel-safe *because* it uses `ADD`.
+6. **Parallel-safe counting does not make a parallel-safe saga.** `update_step` is an unlocked full-record
+   `put_item`. The demo and exercise are correct only because every write to a saga is sequential. Fix
+   the step writes before taking the narration's parallel-compensation suggestion.
+
+## Key terms
+
+- **Saga** — a sequence of local transactions, each committing independently, each paired with a
+  compensating action; achieves eventual consistency where a distributed atomic transaction isn't
+  possible.
+- **Compensating action / compensating transaction** — the operation that logically undoes a
+  completed step when a later step fails. A forward write that neutralises an earlier one, not a
+  rollback.
+- **Forward execution / compensation phase** — the two phases of a saga: run steps in order; on
+  failure, run undos in reverse.
+- **Distributed lock** — exclusive access to a resource across processes, here implemented as a
+  conditional write on a `locked` attribute.
+- **Barrier (barrier counter)** — a synchronisation point reached only when N of N participants have
+  reported in; here an atomic DynamoDB counter gating the saga's final status.
+- **Atomic counter (`ADD`)** — a server-side increment with no read-modify-write gap, so concurrent
+  increments are never lost.
+- **Idempotency** — the property that performing an operation twice has the same effect as once;
+  required of compensating actions because crash recovery may re-run them.
+- **Crash recovery** — resuming a saga from its persisted state after the orchestrator dies, enabled by
+  the state machine, made safe by idempotency.
