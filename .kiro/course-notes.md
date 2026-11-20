@@ -2293,3 +2293,191 @@ count is diagnostic; the correctness of the final record is the result.
   fails, to avoid an inconsistent state (e.g., refund a charge for a service never provisioned).
 - **Human-in-the-loop escalation** — pausing an automated workflow and handing a decision to a person,
   with full context attached, when the error is too complex or critical to automate.
+
+## The exercise: food delivery, with state recovery
+
+Exercise file: `lab_6/food_delivery_state.py` (at the `lab_6/` root). Infrastructure:
+`lab_6/stack.yaml`. Same shared-state pattern as the demo — `update_order` is `update_trip` with the
+table swapped — plus two additions: **four agents instead of three** (more concurrent writers, more
+conflicts) and **state recovery** when a later step invalidates earlier work.
+
+```
+          Customer places order
+                   │
+   ┌───────────────▼────────────────────────────┐
+   │  DynamoDB: lesson-06-shared-state-order-   │
+   │            state                           │
+   │  order_id (PK) │ version │ restaurant │    │
+   │  driver │ total_price │ status │ progress  │
+   └───┬──────────┬──────────┬──────────┬───────┘
+       │          │          │          │
+  ┌────┴─────┐ ┌──┴─────┐ ┌──┴──────┐ ┌─┴───────┐
+  │Restaurant│ │ Driver │ │  Price  │ │ Status  │   four agents, ONE record
+  │ Confirm  │ │ Assign │ │  Calc   │ │ Tracker │
+  └──────────┘ └────────┘ └─────────┘ └─────────┘
+       │
+       ▼  if rejected AFTER driver + price already written:
+  ┌──────────────────────────────────────────────┐
+  │ recover_order → driver=None, total_price=None,│
+  │                 status="cancelled"            │
+  └──────────────────────────────────────────────┘
+```
+
+### The four agents
+
+| Agent | Tool | Writes | Logic |
+|---|---|---|---|
+| RestaurantConfirmAgent | `confirm_order` | `status` → `confirmed` or `rejected` | the only agent with a constructor flag: `build_restaurant_confirm_agent(simulate_rejection=True)` |
+| DriverAssignAgent | `assign_driver` | `driver` | preferred driver from `customer_memory` if available, else highest-rated — same shape as the demo |
+| PriceCalculatorAgent | `calculate_price` | `total_price` | `subtotal + 8% tax + $4.99 delivery`, computed from the `items` array |
+| StatusTrackerAgent | `update_status` | `progress`, `status` | appends a timestamped line; sets `status: "ready"` **only if** `driver` *and* `total_price` are both already present |
+
+The StatusTracker's condition is the interesting one. It reads the record and only promotes to `ready`
+if the other two agents have already written. In the sequential scenario that's guaranteed; in the
+concurrent scenario it depends on *when* the tracker's read lands relative to the others. If it runs
+first, it sees no driver and no price, leaves `status` as `pending`, and the order ends "incomplete"
+even though all four agents succeeded. That isn't a locking bug — the locking worked perfectly — it's
+a **data dependency** the exercise fans out as if it were independent. Module 3's golden rule: this
+agent is *not* independent of the other two, and parallelizing it is a design error the exercise
+commits to generate conflicts.
+
+### Memory stores more than one fact this time
+
+`customer_memory` is the demo's `rider_memory` with a wider record. `assign_driver` writes four things
+per customer — `preferred_driver`, `last_driver`, `favorite_restaurant`, `usual_address` — not just the
+driver. Same dict, same in-process-only lifetime, same "stand-in for AgentCore Memory" caveat. The
+`favorite_restaurant` and `usual_address` fields are written but **never read** anywhere in the file;
+they're there to show what a customer profile would accumulate, not because anything uses them.
+
+### `recover_order` — the compensating transaction
+
+This is the new function, and it's short:
+
+``` Python
+def recover_order(order_id: str) -> dict:
+    return update_order(order_id, {
+        "driver": None,
+        "total_price": None,
+        "status": "cancelled",
+        "progress": ["Order rejected by restaurant", "Partial updates cleaned up"],
+    })
+```
+
+Two things make it correct rather than merely tidy:
+
+**It goes through `update_order`, so it's version-locked.** Recovery is itself a write that could
+conflict with a concurrent writer. By routing through the same optimistic-locking path, the cleanup
+can't be silently clobbered by an agent that happens to write at the same moment — and it can't clobber
+*them* either. The lesson text names this precisely: "a concurrent writer cannot quietly clobber the
+cleanup."
+
+**It resets to a consistent state, not to the prior state.** It doesn't restore version 0 or replay
+history. It writes a *new* state — `cancelled`, with the orphaned fields nulled and a `progress` entry
+explaining why — that is internally consistent. That's what a compensating transaction is: not an undo
+button, but a forward write that neutralises the effects of earlier writes. The record's version keeps
+climbing; the history is still in the write log; the *current* state is simply one that makes sense.
+
+### How Scenario 3 is staged — and why the staging matters
+
+The narration describes the normal pipeline as restaurant-first. **Scenario 3 deliberately runs the
+restaurant agent last:**
+
+```
+  Scenario 3 order of operations:
+    1. DriverAssignAgent      → driver written           (v1)
+    2. PriceCalculatorAgent   → total_price written      (v2)
+    3. RestaurantConfirmAgent → status: "rejected"       (v3)   ← the gate, run LAST
+    4. recover_order()        → driver=None, price=None, cancelled   (v4)
+```
+
+This inversion is the whole point of the scenario: it *manufactures* partial state so there's
+something to recover from. But notice what it inverts. **Module 4's gate pattern said: validate
+first, so you never spend compute on work the precondition rules out.** Applied here, you'd confirm the
+restaurant *first*, and a rejection would halt before any driver or price work happened — no partial
+state, nothing to clean up, no recovery needed.
+
+So the exercise is showing a recovery for a failure that correct ordering would have prevented. That
+doesn't make the recovery pattern pointless — it makes it the **second line of defence**. In the
+concurrent scenario, or in any real system where the restaurant can reject *while* other agents are
+mid-flight, you can't rely on ordering, and compensation is the only tool left. The honest framing:
+**sequence your gates to avoid needing compensation; build compensation for the cases where you
+can't.**
+
+### What actually triggers the recovery — nothing, yet
+
+Read `main()` carefully. The narration says the restaurant rejects and "that's when the recovery
+function kicks in," as if rejection *causes* cleanup. It doesn't. `confirm_order` writes
+`status: "rejected"` and returns. Then `main()`, as a **separate scripted step**, calls
+`recover_order()`:
+
+``` Python
+run_agent_with_retry(lambda: build_restaurant_confirm_agent(True), ...)   # writes "rejected"
+# ... prints status ...
+recovered = recover_order(order3["order_id"])                            # a separate, manual call
+```
+
+No code inspects the status and *decides* to recover. The orchestrator script just happens to call
+cleanup next, because the author knew this scenario would reject. In Scenario 2 — where four agents run
+concurrently and the restaurant *could* in principle reject mid-flight — **there is no recovery path at
+all**; the `simulate_rejection` flag is hardcoded `False` there, so it never arises. The exercise
+demonstrates the *shape* of a compensating transaction (what `recover_order` writes) but not its
+*trigger* (what detects the need and invokes it). A real version would check `status == "rejected"`
+after the parallel phase and call recovery conditionally — Module 4's gate, applied *after* the fan-out
+instead of before.
+
+### Two things in the lesson text to not copy
+
+**The lesson text's `update_order` has a subtle flaw the real file doesn't.** The text version puts
+`raise VersionConflictError(...)` *after* the loop and has no `if attempt < max_retries - 1` guard
+around the sleep, so it sleeps 0.4s on the final failed attempt before giving up — wasted time, and the
+raise is structurally separated from the conflict that caused it. The actual file guards the sleep and
+raises inside the `except` on the last attempt, which is the correct shape. Copy the file, not the text.
+
+**Scenario 2 swallows every exception.** The concurrent block does
+`try: future.result() except Exception: pass`. If an agent fails outright — not a version conflict, a
+real error — it is silently discarded and the final-state print will show `?` for whichever field
+didn't get written. The demo's Scenario 2 did `for future in as_completed(futures): pass`, which is
+*also* wrong (never calls `.result()`, so exceptions are never surfaced at all). Neither is what you
+want; log the failure and decide whether the order is still viable.
+
+### The three orders
+
+| Order | Customer | Restaurant | Scenario | What it shows |
+|---|---|---|---|---|
+| ORD-001 | Alice (CUST-42) | Tokyo Ramen House | 1 — sequential | four agents in order, version 0 → 4, `status: ready`, total = subtotal + 8% + $4.99 |
+| ORD-002 | Bob (CUST-77) | Bella Italia | 2 — concurrent | four writers on one record; conflicts > 0, all resolved; final state correct *if* the tracker read after the others |
+| ORD-003 | Alice again | Tokyo Ramen House, `simulate_rejection: True` | 3 — recovery | preferred driver recalled from memory → price computed → **rejected** → `recover_order` → cancelled, driver and price nulled |
+
+ORD-003 does double duty: it's the recovery test *and* the returning-customer memory test (Alice's
+driver from ORD-001 is recalled before the rejection wipes it). The write log at the end shows the
+version climbing through the recovery write — cleanup is a write like any other.
+
+## Common mistakes the exercise names
+
+**Forgetting the `ConditionExpression`.** Without it, `put_item` of the full record is last-writer-wins,
+and other agents' fields are silently erased. The condition is the only thing standing between this
+design and a lost update — see the `put_item` vs `update_item` discussion in the demo section.
+
+**Modifying the expected version before checking.** The condition must compare against the version
+you *read*, not the version you're *about to write*. The file increments `current["version"]` in the
+local copy but passes the *original* `expected_version` to the condition. Swap them — condition on
+`expected_version + 1` — and the stored version is never equal to it, so **every write fails forever**.
+A one-character bug that makes the system look permanently contended.
+
+**Ignoring persistent memory / mixing the two stores.** Putting customer preferences in the order record
+bloats every order with data that belongs to the customer, and loses it when the order's TTL fires. The
+module's division holds: transactional state in DynamoDB, cross-session preferences in a memory
+service. The exercise honours it — `customer_memory` is separate from the order table — even though the
+memory half is a dict.
+
+## Three things the exercise adds to the demo's lessons
+
+1. **Compensating transactions are forward writes, not undos.** `recover_order` doesn't restore an
+   earlier version; it writes a *new* consistent state and lets the version keep climbing. And it goes
+   through the same lock, so cleanup can't race with the writes it's cleaning up.
+2. **Order your gates to avoid needing compensation; build compensation anyway.** Confirming the
+   restaurant first would have made Scenario 3's recovery unnecessary. But concurrent systems can't
+   always sequence gates ahead of the work, and that's when compensation is the only option.
+3. **Showing the cleanup is not the same as triggering it.** The exercise scripts the recovery call;
+   nothing detects the need for it. Real systems need the detection step — check state after the
+   parallel phase, decide, then compensate.
