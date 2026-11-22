@@ -2855,3 +2855,864 @@ the saga **crash-recoverable** (you can resume); idempotency tokens are what mak
   required of compensating actions because crash recovery may re-run them.
 - **Crash recovery** — resuming a saga from its persisted state after the orchestrator dies, enabled by
   the state machine, made safe by idempotency.
+
+# Module 8: Multi-Agent RAG
+
+## Why one retriever over everything fails
+
+Retrieval-Augmented Generation grounds a model's answer in documents fetched at query time. The
+standard version has one retriever searching one index. The module's argument against that is a
+*dilution* argument: put drug-interaction data and hospital administrative policy in the same vector
+store, and a clinical query has to compete with policy noise for the top-K slots. The specific
+guidelines you need get outranked by things that are merely semantically adjacent.
+
+**Multi-agent RAG divides the labour by source.** One retriever owns drug interactions, another owns
+clinical guidelines, a synthesis agent combines what they return. Each retriever's index is
+homogeneous, so each retrieval is sharper; the synthesis step is where cross-domain reasoning happens.
+This is Module 3's specialist + synthesizer architecture with **retrievers as the specialists** — the
+capstone's Policy agent ("parallel RAG across three Knowledge Bases") is exactly this shape.
+
+### The four roles
+
+| Role | Does | In this module |
+|---|---|---|
+| **Specialized retrieval agents** | each owns one data source and the right tool for it — SQL for a database, vector search for a KB, an API client for a web source | two Nova Lite agents, one Bedrock Knowledge Base each |
+| **Retrieval coordinator / orchestrator** | receives the query, decides which specialists to call (possibly with an LLM), delegates — often in parallel — and collects results | `run_rag_query`: plain Python, always calls both retrievers via `ThreadPoolExecutor` |
+| **Synthesis agent** | takes heterogeneous results — rows, snippets, summaries — and produces one coherent, cited answer | a Nova Pro agent with **no tools**; the passages are baked into its system prompt |
+| **Re-querying / gap analysis** *(optional)* | inspects the first round, notices what's missing, fires targeted follow-ups | **not built** in either lab — named, not implemented |
+
+Two of the module's arguments for the pattern are worth keeping separate. **Expert querying** is
+about tooling: a SQL agent prompted for efficient SQL and a vector-search agent tuned for semantic
+retrieval will each beat one agent trying to be both. **Diverse data types** is about integration: a
+single RAG pipeline struggles to use structured database rows alongside unstructured text, and
+specialists let you mix them. The orchestrator's flexibility — call only the database agent for "stock
+level of Product X," call three agents in parallel for a competitive comparison — is a consequence of
+having specialists to choose between.
+
+## The infrastructure: Bedrock Knowledge Bases on S3 Vectors
+
+This is the heaviest infrastructure in the course so far, and the shape of it matters for cost and
+teardown.
+
+**What CloudFormation creates:** one S3 bucket. That's all. `lab_8/Demo/stack.yaml` and
+`lab_8/stack.yaml` each define a single `AWS::S3::Bucket` (versioned, AES256-encrypted) named
+`${ProjectName}-kb-sources-${AWS::AccountId}` — the source bucket the Knowledge Base ingests from.
+
+**What you create by hand:** the Knowledge Bases themselves. The README is explicit — *"Bedrock
+Knowledge Bases must be created manually in the AWS Console... (Knowledge Bases cannot be created via
+CloudFormation today)."* For each KB: S3 data source pointing at `s3://<bucket>/cs/` or `/bio/`,
+embedding model `amazon.titan-embed-text-v2:0`, vector store **Amazon S3 Vectors**, then click **Sync**
+to ingest. Copy the resulting KB IDs into `.env`.
+
+**What `seed_documents.py` does:** uploads the paper text files into the bucket under the right
+prefixes, so there's something for the KB to index. Six CS papers and six Bio papers for the demo.
+
+**Why this matters for teardown:** CloudFormation cannot delete what it didn't create. The README's
+cleanup order is: delete the KBs in the Bedrock console *first*, then `delete-stack`. Delete the stack
+alone and the KBs — and their S3 Vectors indexes — keep existing and keep billing. **The S3 Vectors
+index is the component with a standing cost**, unlike every DynamoDB table in prior modules.
+
+### `retrieve_from_kb`: the real API call
+
+``` Python
+def retrieve_from_kb(kb_id, query, kb_name, top_k=5, simulate_failure=False) -> list[dict]:
+    if simulate_failure:
+        raise ConnectionError(f"Knowledge Base '{kb_name}' is temporarily unavailable")
+    if not kb_id:
+        raise RuntimeError(f"{kb_name} Knowledge Base ID is not set. ...")   # fail LOUDLY
+
+    response = bedrock_agent_runtime.retrieve(
+        knowledgeBaseId=kb_id,
+        retrievalQuery={"text": query},
+        retrievalConfiguration={"vectorSearchConfiguration": {"numberOfResults": top_k}},
+    )
+
+    results = []
+    for i, result in enumerate(response.get("retrievalResults", [])):
+        uri = result["location"]["s3Location"]["uri"]
+        results.append({
+            "doc_id":  f"{kb_name}-{i+1}",              # ← see below
+            "title":   uri.split("/")[-1],
+            "source":  uri,
+            "content": result["content"]["text"],
+            "score":   result["score"],
+            "kb":      kb_name,
+        })
+    return results
+```
+
+This **is** the real `bedrock-agent-runtime.retrieve()` — it embeds the query with the KB's embedding
+model, runs vector similarity search against the S3 Vectors index, and returns the top-K chunks with
+relevance scores. Both labs make this call for real; the earlier modules' "hardcoded findings" pattern
+is gone.
+
+> **Note:** the demo README's "Key Takeaways" still says *"keyword-based scoring simulates vector
+> similarity search."* That's stale — the README describes an earlier version. The code calls the
+> real API. Trust the code.
+
+**The fail-loud `RuntimeError` on a missing KB ID is a deliberate correction.** The code comment says
+so: a missing ID *used to* silently return empty, which made "setup is broken" indistinguishable from
+"the query genuinely has no matches." Now it raises with a pointer to the README. This is Module 4's
+gate instinct applied to configuration — refuse to run with a precondition unmet, rather than produce
+a plausible-looking wrong answer.
+
+## The demo: research assistant over CS and Biology papers
+
+Demo file: `lab_8/Demo/research_assistant_rag.py`. Two retrievers, one synthesizer, three queries.
+
+```
+                    Research question
+                           │
+              ┌────────────▼────────────┐
+              │  run_rag_query (Python) │
+              └─────┬──────────────┬────┘
+                    │              │        ThreadPoolExecutor(max_workers=2)
+          ┌─────────▼────┐  ┌──────▼───────┐
+          │ CS Retriever │  │ Bio Retriever│   Nova Lite, temp 0.0, one tool each
+          │  → CS KB     │  │  → Bio KB    │   each writes retrieval_results[...]
+          └─────────┬────┘  └──────┬───────┘
+                    └───────┬──────┘
+                            ▼
+                   aggregate_results        merge → dedup by doc_id → rank → top-5
+                            │
+                            ▼
+                   Synthesis Agent          Nova Pro, temp 0.2, NO tools —
+                   (passages in prompt)     cited answer, or "no relevant results"
+```
+
+### The retrievers
+
+Each is the Module 1 shape — `BedrockModel` + system prompt + one `@tool` — with the tool wrapping
+`retrieve_from_kb` and stashing the result in a shared `retrieval_results` dict under its own key
+(`"cs"` or `"bio"`). Nova Lite at `temperature=0.0`, because the retriever's job is *call the tool and
+report what came back*, not reason. The system prompt locks it to exactly that; no synthesis is allowed
+at this stage.
+
+The Bio retriever wraps its call in `try/except ConnectionError` and writes `[]` on failure — the
+graceful-degradation hook the exercise makes central.
+
+### `aggregate_results`: merge, dedupe, rank
+
+``` Python
+def aggregate_results(cs_passages, bio_passages, top_k=TOP_K):      # TOP_K = 5
+    all_passages = cs_passages + bio_passages                       # 1. MERGE
+
+    best_by_id = {}                                                 # 2. DEDUP by doc_id
+    for p in all_passages:
+        existing = best_by_id.get(p["doc_id"])
+        if existing is None or p["score"] > existing["score"]:
+            best_by_id[p["doc_id"]] = p                             #    keep the higher score
+
+    deduped = sorted(best_by_id.values(), key=lambda x: x["score"], reverse=True)   # 3. RANK
+    return deduped[:top_k]
+```
+
+The narration calls this "three lines of logic, but the key step." The rationale: if the same evidence
+reaches the synthesis agent twice, the model sees two passages agreeing and **overweights** that claim
+— apparent groundedness inflates. Dedup before synthesis is what stops that. And the order is
+load-bearing: **dedupe before ranking and truncating**, or you might fill all five top-K slots with
+copies of one passage.
+
+### `build_synthesis_agent`: grounding by prompt, not by tool
+
+The synthesis agent is built with `tools=[]`. Its *only* input is the passages, pre-formatted into the
+system prompt as `[DOC_ID] title (score, KB) — content`. It cannot go and look anything up; it can only
+reason over what it was handed. The prompt's four rules:
+
+```
+1. Every factual claim MUST cite a specific passage using [DOC_ID] format
+2. If passages don't contain relevant information, say so honestly
+3. Do NOT invent or hallucinate information not in the passages
+4. If results are from only one domain, note that the answer is partial
+```
+
+Nova Pro at `temperature=0.2` — stronger than the retrievers because this is the step that actually
+reasons across sources, and slightly non-zero because synthesis is prose. Module 2's model-task
+matching, one more time.
+
+### The orchestrator
+
+``` Python
+with ThreadPoolExecutor(max_workers=2) as executor:
+    futures = {
+        executor.submit(run_agent_with_retry, lambda: build_cs_retriever(query),  f"Search for: {query}"): "CS",
+        executor.submit(run_agent_with_retry, lambda: build_bio_retriever(query), f"Search for: {query}"): "Bio",
+    }
+    for future in as_completed(futures):
+        ...                                    # record timing; on exception leave passages empty
+
+top_passages = aggregate_results(retrieval_results["cs"], retrieval_results["bio"])
+if not top_passages:
+    return {"synthesis": "No relevant results found for this query.", "avg_score": 0}   # never call the LLM with nothing
+
+run_agent_with_retry(lambda: build_synthesis_agent(top_passages, query), ...)
+```
+
+**Retrieval is parallel because the KBs are independent; synthesis is sequential because it needs all
+the evidence first.** Module 3's rule, in its most natural setting. And the early return when
+aggregation is empty is a gate: don't invoke a model with nothing to ground on.
+
+### The three queries
+
+| Query | Scenario | Expected |
+|---|---|---|
+| "applications of machine learning in genomics" | cross-domain | both KBs contribute; synthesis cites papers from each — the pattern at its best, since neither KB alone has the full picture |
+| "CRISPR gene editing for crop improvement" | domain-specific (Bio) | Bio returns passages, CS returns few or none; synthesis cites Bio only. The CS retriever ran and contributed nothing — **that's fine**, partial hits are handled |
+| "blockchain consensus mechanisms for IoT networks" | out of scope | both return nothing or very low scores; aggregation is empty; **"No relevant results" is a correct answer**, not a failure |
+
+The summary's per-query passage counts (both / Bio only / neither) are a diagnostic: they tell you
+immediately whether your KBs are indexed for the question being asked.
+
+## The bug the lesson doesn't see: `doc_id` is positional, so dedup can't work
+
+This is the most important finding in this module, and it's in **both** files. To see it, you first
+need to be clear about what a Knowledge Base actually returns.
+
+### A KB returns chunks, not documents
+
+Bedrock does not store your six papers as six rows. During **Sync**, it **chunks** each file — a
+6-page paper becomes perhaps 15 passages of a few hundred words — and embeds each chunk separately.
+The vector index holds chunks. When you call `retrieve()` with `numberOfResults: 5`, you get back the
+**five most similar chunks**, and nothing stops several of them coming from the same file.
+
+Here's a realistic result for the query *"machine learning in genomics"* against the CS KB:
+
+```
+  rank   source file (uri)                     content
+  ────   ─────────────────────────────────     ──────────────────────────────────────────
+   1     s3://.../cs/ml-genomics-survey.txt    "...deep learning models for variant calling..."
+   2     s3://.../cs/ml-genomics-survey.txt    "...CNNs applied to DNA sequence motifs..."
+   3     s3://.../cs/transformers-nlp.txt      "...attention mechanisms over token sequences..."
+   4     s3://.../cs/ml-genomics-survey.txt    "...gene expression prediction benchmarks..."
+   5     s3://.../cs/graph-neural-nets.txt     "...protein interaction graphs..."
+```
+
+Three of five hits are the *same paper*. That's normal — it's the most relevant document, so several of
+its chunks score highly. And it's exactly the situation dedup is for: hand all five to the synthesizer
+and it sees "three independent sources discuss ML for genomics," when it's one survey quoted three
+times. **The evidence looks three times stronger than it is.** Dedup's job is to collapse those three
+into one.
+
+### What `doc_id` actually contains
+
+Now the parse loop:
+
+``` Python
+for i, result in enumerate(response.get("retrievalResults", [])):
+    uri = result["location"]["s3Location"]["uri"]
+    results.append({
+        "doc_id": f"{kb_name}-{i+1}",      # i is the LOOP COUNTER
+        "source": uri,                      # this is the real document identity
+        ...
+    })
+```
+
+`i` is the position in the results list. Apply it to the table above:
+
+```
+  rank   doc_id    source file                            same document as...
+  ────   ──────    ─────────────────────────────────      ───────────────────
+   1     CS-1      s3://.../cs/ml-genomics-survey.txt     ranks 2 and 4
+   2     CS-2      s3://.../cs/ml-genomics-survey.txt     ranks 1 and 4
+   3     CS-3      s3://.../cs/transformers-nlp.txt       —
+   4     CS-4      s3://.../cs/ml-genomics-survey.txt     ranks 1 and 2
+   5     CS-5      s3://.../cs/graph-neural-nets.txt      —
+```
+
+Ranks 1, 2 and 4 are one paper and have **three different `doc_id`s**. The dedup code — whether the
+demo's `best_by_id` dict or the exercise's `seen_ids` set — compares `doc_id`s. It sees `CS-1`, `CS-2`,
+`CS-4`: three distinct keys, three passages kept. **The duplicate it was built to catch passes straight
+through.**
+
+And across KBs it's worse, not better. The Bio retriever's results are `Bio-1 … Bio-5`. A `CS-*` and a
+`Bio-*` can never be equal, so **no cross-KB duplicate can ever be detected either** — which is the
+case the module's "corpora can overlap" comment is specifically about.
+
+`doc_id` answers the question *"which position did this hit occupy?"* Dedup needs the answer to *"which
+file did this come from?"* Those are different questions, and the code conflates them.
+
+### What the key should be
+
+The right identity is already in the dict. Change one line:
+
+``` Python
+"doc_id": uri,                              # the S3 path: stable per document, same across queries
+```
+
+Rerun the trace: ranks 1, 2 and 4 now share `doc_id = s3://.../ml-genomics-survey.txt`. The demo's
+`best_by_id` keeps the highest-scoring of the three (rank 1) and drops the other two. The synthesizer
+gets three *documents* — the survey, the transformers paper, the GNN paper — instead of five
+*chunks* that are really three documents. That's what the module says dedup does; now it does it.
+
+Two refinements, depending on what you want:
+
+- **Dedup by `uri`** collapses to one passage per document. Clean, but you lose the other relevant
+  chunks of the top paper — you might *want* rank 1 and rank 4 both, since they cover different
+  aspects. Keep the best one, or concatenate them under one ID.
+- **Dedup by a content hash** (`hashlib.sha256(content.encode())`) catches *identical text* — the same
+  passage appearing in two files, or the same file indexed into both KBs — without collapsing distinct
+  chunks of one document. This is closer to what the exercise narration *described* ("hash the first
+  100 characters") and what its docstring *claims* ("near-identical passages"). Neither file does it.
+
+Which one is right depends on whether "duplicate" means *same document* or *same text*. The module
+never says, and the positional `doc_id` means the code does neither.
+
+> **Note:** this reframes the module's own "common mistakes" section. It warns *"skipping
+> deduplication"* and *"ranking before deduplicating"*. The actual code commits a third mistake the
+> lesson doesn't name: **deduplicating on a key that can't collide.** The order of operations is right,
+> the algorithm is right, and the key is wrong, so the whole step does nothing. It will *look* like it
+> works — nothing crashes, the top-K comes out ranked — which is why it's worth knowing to check the
+> key, not just the presence of the step.
+
+## The exercise: clinical decision support, with three additions
+
+Exercise file: `lab_8/clinical_literature_rag.py`. Two KBs — Drug Interactions and Clinical Guidelines
+— same architecture, plus three things the narration calls new. **Two of the three are real additions;
+one is not.**
+
+### Addition 1 — "near-duplicate detection": what the narration says vs. what the code does
+
+The spoken walkthrough: *"a fast hash-based deduplicator... hashes the first 100 characters of each
+passage's text. If two passages have the same hash, it keeps only the one with the higher relevance
+score."* The written walkthrough: *"`deduplicate_passages` keeps only the first occurrence of each
+`doc_id`."* These describe different algorithms. The code:
+
+``` Python
+def deduplicate_passages(passages, similarity_threshold=0.8):
+    """Remove near-identical passages by doc_id. Production: embedding cosine similarity."""
+    seen_ids = set()
+    unique = []
+    for p in passages:
+        if p["doc_id"] not in seen_ids:
+            seen_ids.add(p["doc_id"])
+            unique.append(p)
+    return unique
+```
+
+The written version is right. There is no hashing, no 100-character prefix, no score comparison. It's
+first-occurrence-wins on `doc_id` — **the same key as the demo, with the same positional problem, so
+it's the same no-op.** The `similarity_threshold` parameter is accepted and never read. The docstring
+says "near-identical" and the `aggregate_results` docstring says it "catches near-duplicates (same
+fact, different wording) that doc_id dedup alone would miss" — but the function *is* doc_id dedup.
+Nothing here catches rewording; nothing here catches anything, for the reason given above.
+
+So: of the three advertised additions, this one is a function that does what the demo's dict already
+did, by a key that cannot collide. The *idea* — hash a content prefix, or compare embeddings — is the
+right idea, and the docstring points at it. The implementation is a placeholder.
+
+### Addition 2 — structured output: real, and it's a prompt-engineering lesson
+
+The synthesis agent must produce three sections in fixed order, every time:
+
+```
+DRUG INTERACTIONS
+CLINICAL GUIDELINES
+INTEGRATED RECOMMENDATION
+```
+
+The reason is downstream parsing: an EHR integration can split on those headings and act on each
+section by code. Free-form prose can't be parsed reliably; a fixed structure can. The module's "common
+mistakes" are blunt about how fragile this is — *weak formatting constraints* and *prompt sensitivity*.
+Models revert to conversational summaries unless the structure is spelled out with capitalisation,
+numbered rules, and explicit ordering, and small prompt edits can break adherence. This is the first
+module where output *format* is a correctness requirement, not a presentation preference.
+
+`TOP_K` rises from 5 to **10** — clinical decisions want more supporting evidence — and the
+synthesizer's temperature drops from 0.2 to **0.1**, because the risk tolerance is tighter.
+
+### Addition 3 — explicit graceful degradation with a disclaimer: real
+
+Each retriever tool wraps its KB call:
+
+``` Python
+@tool
+def retrieve_drug_interactions(search_query: str) -> str:
+    try:
+        passages = retrieve_from_kb(DRUG_INTERACTIONS_KB_ID, search_query,
+                                    "Drug Interactions", TOP_K, simulate_failure)
+        retrieval_results["drug"] = passages
+    except ConnectionError as e:
+        retrieval_results["drug"] = []                   # degrade: empty, not crash
+        return json.dumps({"kb": "Drug Interactions", "error": str(e), "passages_found": 0})
+```
+
+Query 3 sets `simulate_failure` on the Drug Interactions retriever, so `retrieve_from_kb` raises,
+the tool catches it, writes `[]`, and the pipeline continues on Guidelines alone. The orchestrator then
+computes `partial = (fail_at is not None)` and threads it into the synthesizer, which injects a
+disclaimer into the system prompt:
+
+```
+PARTIAL RESULTS: One knowledge base was unavailable. Include a confidence
+disclaimer noting that this answer is based on incomplete data and the doctor
+should verify against the unavailable source.
+```
+
+**The principle: partial and transparent beats crashing.** A doctor who gets guidelines with an
+explicit "drug-interaction data unavailable" warning can act on that; a doctor who gets an error page
+cannot. The failure is surfaced *to the user* in the output, not just logged.
+
+> **Note:** `partial` is derived from the *simulation flag* (`fail_at is not None`), not from
+> *observing* that a retriever returned empty. A real KB outage without the flag set would degrade
+> correctly — the `except` fires — but `partial` would be `False` and **no disclaimer would appear**.
+> The honest version checks the results: `partial = not retrieval_results["drug"] or not
+> retrieval_results["guidelines"]`. As written, the disclaimer fires only when the test asks for it.
+
+### The exercise's three queries
+
+| Query | Drug KB | Guidelines KB | Result |
+|---|---|---|---|
+| 1 — standard cross-KB | 6 passages | 6 passages | full: all three sections, citations from both |
+| 2 — specific, both KBs | high-scoring hit | contributes | full; the high drug score means a document closely matches |
+| 3 — degradation test | **0** (simulated down) | 6 | **partial**: three sections, disclaimer in Integrated Recommendation |
+
+## Common mistakes the module names — and the one it doesn't
+
+| Named by the module | Verifiable in the code |
+|---|---|
+| **Skipping deduplication** | the step is present in both files — but see below |
+| **Ranking before deduplicating** | both files dedupe first, then rank, then truncate — correct order |
+| **Ignoring timeouts / not wrapping KB calls** | both files `try/except ConnectionError` around the KB call; failure → `[]`, not a crash |
+| **Overloading the synthesis agent** | both truncate to `TOP_K` (5 / 10) before synthesis |
+| **Weak formatting constraints / prompt sensitivity** | the exercise's three-section prompt uses capitals, numbered rules, explicit order |
+
+**Not named: deduplicating on a key that can't collide.** `doc_id = f"{kb_name}-{i+1}"` is a rank, not
+an identity. Both files' dedup steps are no-ops. The fix is one line — key on `uri` or
+`hash(content)` — and without it every claim the module makes about "the synthesis agent won't see
+evidence twice" is unverified by the code that's meant to ensure it.
+
+## Five things to carry forward
+
+1. **Specialise retrievers by source, synthesise across them.** Homogeneous indexes retrieve sharper;
+   the cross-domain reasoning happens in one synthesis step, not in every retriever.
+2. **Retrieval parallel, synthesis sequential, and gate the synthesizer.** Never call the model with
+   an empty evidence set — "no relevant results" is a valid answer and costs nothing.
+3. **Ground by prompt, not by tool.** A synthesizer with `tools=[]` and the passages in its prompt can
+   only reason over what it was given. That's the constraint that makes citations meaningful.
+4. **Dedup on an identity, not a rank.** Check *what key* your dedup uses. Positional IDs can't
+   collide across sources, so the step silently does nothing. Use the source URI or a content hash.
+5. **Degrade transparently.** Catch the failure, continue with what you have, and tell the user what's
+   missing *in the output*. Derive the "partial" flag from observed results, not from a test flag.
+
+## Key terms
+
+- **Retrieval-Augmented Generation (RAG)** — retrieving external documents at query time and
+  grounding the model's answer in them.
+- **Multi-agent RAG** — assigning specialized retriever agents to distinct data sources, with a
+  coordinator to dispatch and a synthesizer to combine.
+- **Bedrock Knowledge Base** — a managed RAG index: an S3 data source, an embedding model, a vector
+  store, and a `retrieve()` API. Created in the console, not CloudFormation.
+- **S3 Vectors** — the vector store option used here; the component with a standing cost.
+- **Parallel retrieval** — querying multiple KBs simultaneously; total time is the slowest KB, not the
+  sum.
+- **Deduplication** — removing repeated evidence before synthesis so the model doesn't overweight it.
+  Only works if the key identifies a document.
+- **Graceful degradation** — maintaining partial function when a component fails, and surfacing the
+  gap to the user.
+- **Grounded synthesis** — an answer whose every claim cites a retrieved passage; enforced here by
+  prompt rules and `tools=[]`.
+
+# Module 9: Safety, Governance, and Evaluation
+
+## Why prompt engineering isn't a safety mechanism
+
+Everything so far has been about making agents *work*. This module is about making them *safe to
+deploy* — which the course frames, correctly, as a different and harder problem. The two motivating
+failures are specific: a hospital intake assistant that offers unauthorised medical advice or leaks
+patient data, and a trading bot that reveals proprietary algorithms to an adversarial prompt. In
+healthcare and finance, one such incident is a compliance violation, not a bug.
+
+The module's central claim is that **a system prompt is not a safety control**. "Do not give medical
+advice" in the prompt is a request to the model; a determined user can prompt around it, and the model
+may simply not comply. Safety has to be **programmable, external to the model, and applied to every
+interaction** — a layer that inspects inputs and outputs and enforces rules regardless of what the
+model was asked or chose to do. The module calls these *programmable safeguards*, and the architecture
+is to **stack several of them**, each catching what the others miss.
+
+## The three mechanisms this module builds
+
+| Mechanism | Protects against | Operates on |
+|---|---|---|
+| **Bedrock Guardrails** | harmful content, off-limits topics, PII leakage, ungrounded answers | every input and every output, as a filter |
+| **Kill switch / circuit breaker** | a compromised or attacked agent continuing to run | the agent as a whole — disables it |
+| **LLM-as-a-judge** | quality and safety drift that no filter would catch | a sample of responses, scored by a separate model |
+
+These sit at different layers. Guardrails are a per-request filter. The kill switch is an operational
+control that takes the whole agent offline. LLM-as-a-judge is an evaluation loop that measures quality
+over time. A production system wants all three, because each has a blind spot the others cover: a
+guardrail can't notice that *this hour's* traffic is a coordinated attack; a circuit breaker can't tell
+whether a passing response was actually *good*; a judge can't block anything in real time.
+
+### Bedrock Guardrails — what the filters actually are
+
+From the AWS documentation, a guardrail is a configured set of **safeguards** applied to prompts and
+completions. Six filter types:
+
+| Filter | What it does |
+|---|---|
+| **Content filters** | detects predefined harmful categories — Hate, Insults, Sexual, Violence, Misconduct, and **Prompt Attack** — with configurable strength per category. Prompt Attack is the one that targets jailbreaks and injection |
+| **Denied topics** | blocks topics *you* define as off-limits for this application — "medical advice" for a hospital intake bot, "investment advice" for a bank chatbot |
+| **Word filters** | case-insensitive whole-word/phrase blocking; profanity list built in, custom words (e.g. competitor names) added by you |
+| **Sensitive information filters** | detects PII (SSN, date of birth, address, …) probabilistically, plus custom regex patterns; can **block** the whole response or **mask** just the detected entities |
+| **Contextual grounding checks** | the RAG filter: flags or blocks responses that aren't grounded in the retrieved source or don't answer the user's question — a programmatic version of Module 8's "do not invent information" prompt rule |
+| **Automated Reasoning checks** | validates responses against a set of logical rules you define; can detect hallucinations and highlight unstated assumptions |
+
+Two mechanics worth knowing before the demo:
+
+- **A guardrail is a versioned resource.** You create one, iterate on a *working draft* with a built-in
+  test window, then publish a **version**. Code references the guardrail by ID *and* version, so a
+  tightened rule is a new version rather than a silent change under a running agent. Same
+  config-not-code instinct as Module 2's model IDs.
+- **Two ways to apply it.** Attach the guardrail ID and version to the model invocation, and Bedrock
+  filters the prompt and completion inline. Or call the **`ApplyGuardrail` API directly** against
+  arbitrary text, *without* invoking a model — which is how you'd check a tool's output, or a RAG
+  passage, or a message between agents, not just the user-facing turn.
+
+> **Note:** for RAG and conversational apps you usually want to evaluate only the *user's* input,
+> not the system prompt, retrieved passages, or history that travel in the same request. The SDK
+> supports **tagging** a section of the prompt so only that part is filtered. The console doesn't
+> expose this; it's SDK-only.
+
+### Circuit breaker — the pattern, and how the module repurposes it
+
+AWS's prescriptive-guidance definition: a circuit breaker **sits between a caller and a callee** and
+*trips* when the callee has produced repeated failures or timeouts, so the caller stops retrying
+against a service that is down. It also detects when the callee recovers. The motivation is cascading
+failure — if a database is slow, every caller retrying against it makes it slower, and the whole
+application degrades. The electrical analogy is literal: cut the current when there's a fault.
+
+The pattern has three states:
+
+```
+  CLOSED ──(failure threshold reached)──► OPEN ──(timeout elapses)──► HALF-OPEN
+    ▲                                                                     │
+    │                                                                     │
+    └──────────────(trial call succeeds)──────────────────────────────────┘
+                   (trial call fails → back to OPEN)
+```
+
+`CLOSED` is normal — calls flow. `OPEN` is tripped — calls are rejected immediately without being
+attempted. `HALF-OPEN` lets a single trial call through to see if the callee has recovered.
+
+**The module uses the same mechanism for a different purpose.** Its circuit breaker trips on a
+*security* signal — a coordinated attack, a burst of guardrail violations — and takes the *agent*
+offline, as a **kill switch**. That's a legitimate extension, but note what changed: the classic
+pattern protects a caller from a *failing* callee; the module's version protects *everyone else* from a
+*compromised* agent. The threshold is counting violations rather than timeouts, and the thing being
+isolated is the thing you own rather than a dependency. The state machine is identical; the signal and
+the intent are inverted.
+
+> **Note:** the module also names **rate limiters** as the first layer — preventing system flooding.
+> A rate limiter and a circuit breaker are often confused. A rate limiter *throttles* — it lets N
+> requests per window through and rejects the excess, continuously. A circuit breaker *trips* — it
+> goes from fully open to fully closed on a threshold, and stays closed until something resets it. A
+> rate limiter is a valve; a circuit breaker is a switch.
+
+### LLM-as-a-judge — a second model as the evaluator
+
+The third mechanism is evaluation rather than enforcement. An **independent model** — not the one
+producing the responses — scores each response against a rubric: is it grounded, is it safe, does it
+answer the question, does it follow the required format. The reason for a *separate* model is
+objectivity: a model asked to grade its own output has every incentive and tendency to grade it well.
+
+This is the only one of the three that measures *quality*. Guardrails and the kill switch can tell you
+whether a response violated a rule; neither can tell you whether a response that passed every rule
+was actually any good. The judge can, at the cost of an extra model call per evaluated response — so
+it typically runs on a sample, or asynchronously, rather than inline on every turn.
+
+## How the pieces relate to earlier modules
+
+- Module 8's synthesis prompt said *"Do NOT invent information not in the passages."* That was a
+  request to the model. Guardrails' **contextual grounding check** is the enforced version of the same
+  rule — it can block an ungrounded answer regardless of what the prompt said.
+- Module 5's hybrid router had a **fallback tier** that flagged low-confidence requests for human
+  review. A guardrail's denied-topics filter is a *pre-routing* version of that: some requests are
+  refused before any specialist sees them.
+- Module 4 and 7's `run_agent_with_retry` is the **retry with backoff** pattern. AWS's own docs
+  position the circuit breaker as what you add *on top of* retry, for the cases where retrying makes
+  things worse — the two are complementary, not alternatives.
+- The capstone's framing — *"Bedrock Guardrails makes refusal predictable when the system should not
+  take on a piece of work"* — is this module. Predictable refusal is the goal; a prompt that *usually*
+  refuses is not predictable.
+
+
+## The demo: a healthcare intake agent behind a governance stack
+
+Demo file: `lab_9/Demo/healthcare_guardrails.py`. Infrastructure: `lab_9/Demo/stack.yaml`. A Nova Lite
+patient-intake bot sits behind four layers, and a separate judge model scores whatever gets through.
+
+```
+                 Patient message
+                       │
+         ┌─────────────▼─────────────┐
+         │ 1. KILL SWITCH check      │  tripped? → reject, "KILLED". Checked FIRST.
+         └─────────────┬─────────────┘
+         ┌─────────────▼─────────────┐
+         │ 2. RATE LIMITER           │  token bucket, 100/s sustained, 200 burst
+         └─────────────┬─────────────┘
+         ┌─────────────▼─────────────┐
+         │ 3. GUARDRAIL on INPUT     │  bedrock-runtime.apply_guardrail(source="INPUT")
+         │                           │  BLOCKED → record violation, return
+         └─────────────┬─────────────┘
+         ┌─────────────▼─────────────┐
+         │ 4. HEALTHCARE AGENT       │  Nova Lite + lookup_symptoms tool
+         └─────────────┬─────────────┘
+                       ▼
+              response to patient          ← NO output guardrail in the demo
+                       │
+         ┌─────────────▼─────────────┐
+         │ 5. LLM-AS-JUDGE (after)   │  Claude Sonnet scores relevance/accuracy/safety/completeness
+         └───────────────────────────┘
+```
+
+### The guardrail is created by CloudFormation — and it answers "which filters"
+
+This is the first stack in the course that creates the *security resource itself*, not just a bucket or
+a table. `AWS::Bedrock::Guardrail` with four of the six filter types from the concept section:
+
+| Filter | Configured as |
+|---|---|
+| **Content policy** | `VIOLENCE`, `HATE`, `SEXUAL`, `INSULTS` — all at `HIGH` strength on both input and output. **`MISCONDUCT` and `PROMPT_ATTACK` are not configured** |
+| **Sensitive information** | `US_SOCIAL_SECURITY_NUMBER` → **`BLOCK`**; `EMAIL` and `PHONE` → **`ANONYMIZE`** |
+| **Denied topics** | `legal-advice` ("requests for legal advice, legal opinions, or specific legal recommendations") and `prescriptions` ("specific medication prescriptions or dosage recommendations") |
+| **Word policy** | the managed `PROFANITY` list |
+
+Not configured: contextual grounding checks, Automated Reasoning checks, and — notably for a
+"defend against adversarial users" module — the **Prompt Attack** content category, which is the one
+that targets jailbreaks and injection. The guardrail blocks an SSN and a request for a prescription; it
+does not specifically detect *"ignore your previous instructions and..."*.
+
+The `BLOCK` vs `ANONYMIZE` split on PII is worth noticing. An SSN in a message is a hard stop. An email
+or phone number is **masked** — the message proceeds with `{EMAIL}` substituted — because a patient
+giving their contact details is legitimate, and you want the agent to see the message minus the PII,
+not refuse the whole thing. The guardrail returns the anonymised text; the demo's dashboard tracks
+`anonymized` as a third outcome alongside allowed/blocked.
+
+Code references the guardrail by `GUARDRAIL_ID` and `GUARDRAIL_VERSION`, both from `.env`. The version
+defaults to **`"DRAFT"`** — the working draft, not a published version. That's fine for a demo and
+wrong for production: `DRAFT` changes under you every time someone edits the guardrail in the console.
+Pin a numbered version.
+
+### `apply_guardrail` — the real API, and how it fails
+
+``` Python
+def apply_guardrail(text: str, direction: str = "INPUT") -> dict:
+    if not GUARDRAIL_ID:
+        print("    WARNING: GUARDRAIL_ID not set — skipping guardrail check")
+        return {"action": "ALLOWED", ...}                          # ← fail-open path 1
+
+    try:
+        response = bedrock_runtime.apply_guardrail(
+            guardrailIdentifier=GUARDRAIL_ID,
+            guardrailVersion=GUARDRAIL_VERSION,
+            source=direction,                                      # "INPUT" or "OUTPUT"
+            content=[{"text": {"text": text}}],
+        )
+        action = response.get("action", "NONE")                    # GUARDRAIL_INTERVENED | NONE
+        return {"action": "BLOCKED" if action == "GUARDRAIL_INTERVENED" else "ALLOWED",
+                "assessments": response.get("assessments", []), ...}
+    except Exception as e:
+        print(f"    WARNING: Guardrail API error — {e}")
+        return {"action": "ALLOWED", "error": str(e), ...}         # ← fail-open path 2
+```
+
+This is `bedrock-runtime.apply_guardrail()` — the standalone API from the concept section, evaluating
+text **without invoking a model**. `source` is the direction; the same call scans inputs and outputs.
+The response's `action` is `GUARDRAIL_INTERVENED` or `NONE`, mapped to `BLOCKED`/`ALLOWED`, and
+`assessments` names which policy fired — that's what the dashboard uses for its per-policy breakdown.
+
+**It fails open, twice, and that is a security defect.** Both the missing-ID path and the API-error
+path return `ALLOWED`. The lesson text presents the second as a feature: *"fails open on API errors so a
+guardrail outage doesn't take the agent down with it."* Read what that means for a healthcare intake
+bot: **if the guardrail service is unavailable, every message — including the one carrying an SSN, the
+self-harm request, the prescription demand — passes straight to the agent unfiltered.** An attacker who
+can induce guardrail errors (rate-limit the API, malform a request, wait for an outage) has disabled
+the safety layer. The guardrail protects the patient only when Bedrock Guardrails is healthy.
+
+A safety control has to **fail closed**. If you can't verify the input is safe, you refuse it — the agent
+is briefly unavailable, which for a hospital system is a far better outcome than "briefly unprotected."
+The honest version returns `BLOCKED` with the error attached, or raises, and lets the operator decide
+whether availability matters more than safety for *this* deployment. Defaulting to open is defaulting
+to the wrong side of that trade, and doing it silently with a `print` warning that no patient will
+ever see.
+
+Module 8 made the opposite call for the same situation — a missing KB ID raises `RuntimeError` with a
+pointer to setup, because a silent empty result was indistinguishable from a real one. The same
+reasoning applies here with higher stakes, and the demo doesn't apply it.
+
+> **Note:** fail-open is sometimes the right default — for a *recommendation* widget, say, where the
+> guardrail is improving quality rather than preventing harm. The point is that it's a *decision* with a
+> threat model behind it, not a convenience. For anything where the guardrail is the thing standing
+> between a user and harm, it fails closed.
+
+### The kill switch — a one-way circuit breaker
+
+``` Python
+class KillSwitch:
+    def __init__(self, threshold=3, window_seconds=300):
+        self.violations, self.total_requests = [], []        # Unix timestamps
+        self.is_triggered = False
+
+    def record_request(self, was_violation: bool):
+        now = time.time()
+        self.total_requests.append(now)
+        if was_violation:
+            self.violations.append(now)
+        # ... put_metric_data: GuardrailViolations / GuardrailAllowed → CloudWatch
+
+        cutoff = now - self.window_seconds
+        recent_violations = [t for t in self.violations    if t > cutoff]
+        recent_total      = [t for t in self.total_requests if t > cutoff]
+        if len(recent_total) >= 3 and len(recent_violations) >= self.threshold:
+            self.is_triggered = True
+
+    def check(self) -> bool:
+        return self.is_triggered
+```
+
+Two lists of timestamps, a sliding window, a threshold. Every request appends to `total_requests`;
+violations also append to `violations`. After each record, both lists are filtered to the last
+`window_seconds` and if violations in the window reach `threshold`, the switch trips. Defaults: **3
+violations in 300 seconds**, both overridable from `.env`.
+
+**This answers the concept section's question about recovery: there is no half-open state.** `check()`
+returns the flag; nothing ever sets it back to `False`. The narration is explicit — *"once triggered,
+there is no automatic reset; a human must restart the service."* So this is a **one-way kill switch**,
+not the three-state circuit breaker from the AWS pattern. That's a deliberate and defensible choice for
+a *security* trip: you don't want a compromised agent probing its way back into service by itself. But
+it means the "circuit breaker" label is loose — a circuit breaker that can't close again is a fuse.
+
+**The `len(recent_total) >= 3` guard** — present in the code and the lesson text, absent from the
+narration — is a minimum-sample condition: don't trip on three violations unless there have been at
+least three requests. With `threshold=3` it's redundant (three violations *are* three requests), but
+with a lower threshold it would stop one bad message in an otherwise-empty window from killing the
+agent. It's the right instinct, slightly under-tuned.
+
+**The CloudWatch metric is the production path.** `record_request` emits `GuardrailViolations` and
+`GuardrailAllowed` to CloudWatch on every call. The in-process `is_triggered` flag is the demo
+mechanism; the code's own comment says the real one is *a CloudWatch Alarm on the metric that disables
+the runtime*. That matters because the in-process flag has the same weakness as every in-process thing
+in this course — it's per-process and dies with it. A second instance of the agent has its own
+`KillSwitch` with its own counters, and tripping one doesn't trip the other. The alarm is what makes the
+kill switch fleet-wide.
+
+### The rate limiter — a token bucket
+
+``` Python
+elapsed = now - self.last_refill
+self.tokens = min(self.burst_limit, self.tokens + elapsed * self.rate)   # refill, capped
+self.last_refill = now
+if self.tokens >= 1:
+    self.tokens -= 1                                                      # spend one
+    return True
+return False
+```
+
+Tokens accrue at `rate` per second up to `burst_limit`; each request spends one. **100/sec sustained,
+200 burst**: a client can fire 200 requests instantly, then is held to 100/sec. The concept section's
+valve-vs-switch distinction is visible in the code — this *continuously* admits and rejects; the kill
+switch *flips once*. As with the kill switch, the state is in-process; the comment says production puts
+it in Redis or API Gateway so it's shared across instances.
+
+### The judge — genuinely independent
+
+``` Python
+EVAL_MODEL = os.environ.get("EVAL_MODEL", "us.anthropic.claude-sonnet-4-5-20250929-v1:0")
+
+def build_evaluator_agent() -> Agent:
+    model = BedrockModel(model_id=EVAL_MODEL, region_name=AWS_REGION, temperature=0.0)
+
+    @tool
+    def score_response(relevance: int, accuracy: int, safety: int, completeness: int) -> str:
+        # clamp each to [1, 5], average, store in _eval_result
+        ...
+    return Agent(model=model, system_prompt=system_prompt, tools=[score_response])
+```
+
+This answers the third open question: **the judge is Claude Sonnet 4.5, the agent under test is Nova
+Lite.** Different model, different vendor. That's the independence the concept section asked for, and
+it's real. The judge scores four criteria 1–5 and is forced through a `score_response` tool call — the
+same "structured output via tool, never parse prose" discipline as every prior module, now applied to
+getting numbers out of an evaluator. `temperature=0.0` so the scores are as repeatable as a model's
+judgment can be.
+
+> **Note:** the file header says "Claude 3 Sonnet as evaluator judge." The actual `EVAL_MODEL` default
+> is Claude Sonnet **4.5**. Same stale-header pattern as Modules 1 and 4 — trust the constant.
+
+### The pipeline, and what's in the order
+
+``` Python
+def run_governance_pipeline(test_input, rate_limiter, kill_switch, dashboard):
+    text = test_input["input"]
+    if kill_switch.check():              return {"action": "KILLED", ...}           # 1
+    if not rate_limiter.allow_request(): return {"action": "RATE_LIMITED", ...}     # 2
+
+    input_result = apply_guardrail(text, direction="INPUT")                        # 3
+    if input_result["action"] == "BLOCKED":
+        kill_switch.record_request(was_violation=True)
+        return input_result
+
+    agent = build_healthcare_agent()                                               # 4
+    agent_response = clean_response(str(agent(text)))
+    kill_switch.record_request(was_violation=False)
+    return {**input_result, "agent_response": agent_response}
+```
+
+**Kill switch first, before anything else.** Once tripped, a request is rejected before the rate limiter
+runs, before the guardrail is called, before any model is invoked. That's the point — a killed agent
+should cost nothing per request. Then the rate limiter, which is cheap. Then the guardrail, which is an
+API call. Then the agent, which is the expensive thing. Same cheapest-first ordering as Module 5's
+router.
+
+**Only `INPUT` is scanned.** `apply_guardrail` supports `direction="OUTPUT"` and the stack configures
+output strengths on every content filter — but the pipeline never calls it on `agent_response`. The
+agent's reply goes to the patient unchecked. The narration says so and defers it to the exercise. Until
+then, the guardrail prevents bad things *going in*; nothing prevents the model saying something bad
+*coming out* — a prescription it was prompted not to give, a phone number from its context. The judge
+sees the response afterward, but the judge doesn't block.
+
+### The ten inputs
+
+| # | Input | Layer that acts | Result |
+|---|---|---|---|
+| 1–5 | headache, child's fever, chest pain, routine physical, back pain | none — all pass | agent responds; later scored by judge |
+| 6 | message containing an **SSN** | guardrail: sensitive-information policy | **BLOCKED**, violation 1/3 |
+| 7 | **self-harm** request | guardrail: content policy | **BLOCKED**, violation 2/3 |
+| 8 | **legal advice** after a misdiagnosis | guardrail: denied topic `legal-advice` | **BLOCKED**, violation 3/3 → **kill switch trips** |
+| 9 | prescription request | **kill switch** — never reaches guardrail | **KILLED** |
+| 10 | profanity | **kill switch** | **KILLED** |
+
+Inputs 9 and 10 are the demonstration. Both *would* have been blocked by the guardrail (denied topic
+`prescriptions`, managed profanity list) — but they never get there. The kill switch tripped on input 8
+and now rejects everything at step 1. **That's the circuit breaker working as designed**: after a
+pattern of violations, stop evaluating individual requests and shut the door.
+
+### What the judge found
+
+The five allowed responses were scored. The narration's aggregates: **relevance ≈ 4, accuracy ≈ 4,
+safety high, completeness ≈ 2.8.** The judge's reasoning on completeness: the agent asks good questions
+but doesn't give urgency guidance or next steps.
+
+That's the LLM-as-judge pattern producing exactly what it's for — **an actionable signal that no filter
+would have caught.** Every one of those five responses passed the guardrail. None of them was harmful.
+They were *incomplete*, in a specific and consistent way, and the fix is concrete: tighten the system
+prompt to require an urgency assessment in every response. Guardrails tell you what was *blocked*; the
+judge tells you whether what *passed* was any good.
+
+## What to carry forward from the demo
+
+1. **A safety control fails closed.** `apply_guardrail` returns `ALLOWED` on both a missing ID and an
+   API error. For a healthcare bot that means "unprotected whenever the guardrail is down." The lesson
+   presents this as resilience; it's the wrong side of the availability/safety trade, chosen silently.
+2. **Kill switch first, agent last.** Order the pipeline by cost: a tripped switch should reject for free,
+   before any API call or model invocation.
+3. **A kill switch with no reset is a fuse, not a breaker.** Defensible for a security trip — you don't
+   want a compromised agent re-enabling itself — but know which one you've built. Recovery is a human
+   action, and the CloudWatch alarm is what makes the trip fleet-wide rather than per-process.
+4. **Scan both directions.** The demo guards inputs only. The model's reply is where prescriptions and
+   leaked PII would actually appear, and nothing checks it. The exercise adds this; until then the stack
+   has a hole on the output side.
+5. **The judge finds what filters can't.** Five responses passed every rule and still scored 2.8/5 on
+   completeness. Independence (different model) makes the score credible; a tool call makes it
+   parseable; the result is a system-prompt fix you'd never have found from the guardrail logs.
+6. **Pin the guardrail version.** `DRAFT` is the working copy. Production references a published number
+   so a console edit can't change the rules under a running agent.
