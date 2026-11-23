@@ -3996,3 +3996,474 @@ numbers can't be read as a guardrail health signal. They're measuring the agent.
   primary control to miss the primary case.
 - **LLM-as-a-judge** — a separate model scoring responses against a rubric via a forced tool call;
   independent of the model under test to avoid self-evaluation bias.
+
+# Module 10: Production Deployment
+
+## From "it runs" to "it runs for thousands of users"
+
+Every module so far ended with a Python script running on one machine against one set of credentials.
+That's a prototype. This module is about the gap between a prototype and a system a bank would put in
+front of customers — and the course is right that the gap is a *different kind* of work, not more of
+the same. The motivating case: an AI financial advisor at a major bank. Not "does the agent answer
+correctly" but "can it answer correctly, in isolation from the public internet, with every error traced
+and every dollar accounted for, continuously, under load."
+
+The shift in focus the module names: from **getting the code to work** to **ensuring the system is
+resilient**, with automated pipelines that catch errors before a customer ever sees them.
+
+## The three production challenges
+
+| Challenge | What it means concretely | Which earlier modules already touched it |
+|---|---|---|
+| **Security and compliance** | lock down network access so traffic stays internal; attach guardrails as a deployment requirement, not an application choice | Module 9's guardrails — but applied *at the runtime boundary*, so an agent can't be deployed without them |
+| **Latency and monitoring** | track speed continuously; trace errors through a multi-agent call chain to the component that failed | Module 9's CloudWatch metrics were per-request counters; this is distributed tracing across agents |
+| **Cost optimization** | know what the models cost *before* deploying; manage resources so a traffic spike doesn't become a bill spike | Module 2's model-task matching was the per-call version; this is the fleet-wide, over-time version |
+
+The organising idea across all three: **things that were application concerns become platform
+concerns.** In Module 9 the guardrail was a function the pipeline *chose* to call (and, as it turned
+out, could ignore the result of). At production, the runtime enforces it. In Module 2 the model choice
+was a per-agent `.env` variable; at production, it's a cost line that someone has to defend.
+
+## The four learning outcomes, and what each will require
+
+1. **Configure secure runtime environments** — internal-only traffic (VPC networking, no public
+   ingress) and guardrails attached at the runtime level. This is the AgentCore Runtime side of the
+   Module 1 harness-vs-Runtime split: the hosting layer provides isolation, auth gating, and
+   networking, and the configuration lives there rather than in agent code.
+2. **Design deployment pipelines** — moving a multi-agent configuration from sandbox to production
+   *safely*. The word doing the work is "configuration": the capstone has five agents with three model
+   assignments, two guardrails, two KBs and several DynamoDB tables, and a deployment has to move all of
+   that coherently, not one piece at a time.
+3. **Establish a monitoring strategy** — latency, error tracing, overall performance. The linked
+   resource is CloudWatch Application Monitoring (Application Signals, X-Ray traces), which is the
+   AWS-native path and the one the prior course found partially blocked in the lab account.
+4. **Analyse and estimate infrastructure costs** — per-model, per-agent, per-workload. The prior
+   course measured real spend via Cost Explorer; this module presumably formalises that into an
+   estimate-before-deploy discipline.
+
+## Three resources the module links, and what each is for
+
+- **`aws/agentcore-cli` (GitHub)** — the Node-based AgentCore CLI, successor to the Python
+  `bedrock-agentcore-starter-toolkit` used throughout this course. The starter toolkit prints a
+  deprecation warning on every run pointing at this. It's the tool for `agentcore deploy` and runtime
+  management going forward.
+- **CloudWatch Application Monitoring** — Application Signals (service-level latency/error/throughput
+  dashboards) and X-Ray (distributed traces). This is how you follow one request through five agents
+  and see which one was slow.
+- **Well-Architected Operational Excellence pillar** — the AWS framework for "run and monitor systems
+  to deliver business value and continually improve." The vocabulary this module will use for
+  deployment, observability, and incident response comes from here.
+
+## What to carry into the demo
+
+Three things from the prior course's experience with this exact stack, recorded in its `context.md`
+and directly relevant before any deployment is attempted here:
+
+- **The Node AgentCore CLI needs Node 20+. This machine has 18.20.2.** If the module's deployment path
+  goes through `agentcore-cli` rather than the Python starter toolkit, it won't run locally without a
+  Node upgrade. Check which CLI the demo uses before assuming the commands will work.
+- **In the Vocareum lab account, `agentcore deploy` via CodeBuild is blocked at the account level** —
+  an EventBridge cost-control rule kills every build within seconds. The route that worked was
+  `direct_code_deploy`. If this module's demo deploys to AgentCore Runtime, expect the same constraint
+  and don't re-diagnose it.
+- **Application Signals is partially denied in the lab account** — `StartDiscovery` fails for the
+  `voclabs` role, so X-Ray trace delivery doesn't validate. CloudWatch *logs* work. If the module's
+  monitoring section depends on Application Signals, it may not be demonstrable in that account.
+
+And one thing to watch for given the pattern of the last four modules: **whether the "security
+controls" and "guardrails attached at runtime" are actually enforced by the deployed configuration, or
+described in a comment and left to the application.** Module 9's guardrail could be ignored by the
+pipeline. A runtime-level guardrail shouldn't be ignorable. Verify that it isn't.
+
+## The demo: deploying an insurance-claims runtime
+
+Demo files: `lab_10/Demo/deployment_walkthrough.py`, `lab_10/Demo/deploy_stack.py`,
+`lab_10/Demo/stack.yaml`. This is the course's only real deployment to AgentCore Runtime, and the
+module's framing — "this is what a real CI/CD pipeline for an agent looks like" — is the claim to test.
+
+The honest summary first: **the demo makes one real deployment call and prints everything else.** The
+architecture it describes has three layers; the code deploys the top one with a placeholder, describes
+the middle one as text, and describes the bottom one as a dictionary. That's a legitimate way to teach
+the *shape* of a production deployment. It is not a production deployment, and the narration says it is.
+
+### The architecture as described
+
+```
+  ┌─────────────────────────────────────────────────────────────┐
+  │  AGENTCORE RUNTIME        network: PUBLIC · protocol: MCP · guardrail: enabled
+  │    ClaimsRouter      Nova Lite     temp 0.0   10,000 req/day   500 tok
+  │    ClaimsAnalyzer    Claude Sonnet temp 0.1    3,000 req/day  2000 tok
+  │    ClaimsResponder   Nova Pro      temp 0.3   10,000 req/day  1000 tok
+  └─────────────────────────────────────────────────────────────┘
+  ┌─────────────────────────────────────────────────────────────┐
+  │  DEPLOYMENT PIPELINE   (six gated steps)
+  │    Build → Guardrail → Runtime → Memory → Observability → Smoke test
+  └─────────────────────────────────────────────────────────────┘
+  ┌─────────────────────────────────────────────────────────────┐
+  │  MONITORING
+  │    CloudWatch: 4 widgets    X-Ray: 5% sampling    Alarms: error rate → Lambda kills runtime
+  │                                                            P99 latency → page on-call
+  └─────────────────────────────────────────────────────────────┘
+       Cost: ~$2,000/month at 10K req/day · Sonnet is $1,400 of it · 60% cheaper than all-Sonnet
+```
+
+### Supporting infrastructure: what `stack.yaml` creates
+
+Three resources, and this is the first stack in the course to create an **IAM role**:
+
+| Resource | Purpose |
+|---|---|
+| **S3 bucket** `lesson-10-demo-artifacts-<account>` | holds `deployment.zip`; versioned, **all four Block Public Access settings on** — the first bucket in the course to set them |
+| **IAM role** `lesson-10-demo-agentcore-role` | assumed by `bedrock-agentcore.amazonaws.com`; grants `bedrock:InvokeModel*`, `bedrock:ApplyGuardrail`, S3 read/write on the artifact bucket, CloudWatch Logs, X-Ray `PutTraceSegments` |
+| **Bedrock Guardrail** `lesson-10-demo-guardrail` | **a copy of Module 9's healthcare guardrail** — same four content filters, same PII config, and the denied topics are `legal-advice` and **`prescriptions`** |
+
+That last row is a copy-paste artefact. An insurance-claims runtime has a guardrail that denies
+requests for *medication prescriptions*. It will never fire on claims traffic; the topic that *would*
+matter — fraudulent claim coaching, say, or coverage-circumvention advice — isn't configured. The
+stack's own description says "insurance claims guardrail"; its topics say otherwise.
+
+`deploy_stack.py` deploys this stack and exits early if it exists — idempotent, safe to rerun. The
+demo script then reads the role ARN, bucket name, and guardrail ID from the stack's **CloudFormation
+exports** via `list_exports`, falling back to `.env`. No hardcoded IDs; the same code targets dev,
+staging, and production by pointing at a different stack. That part is genuinely the pattern the module
+is teaching, and it works.
+
+### What `deploy_to_agentcore` actually does
+
+``` Python
+def deploy_to_agentcore() -> str:
+    agentcore_control = boto3.client("bedrock-agentcore-control", region_name=AWS_REGION)
+
+    # idempotency: reuse an existing runtime of the same name
+    for r in agentcore_control.list_agent_runtimes().get("agentRuntimes", []):
+        if r["agentRuntimeName"] == runtime_name:
+            return r["agentRuntimeArn"]
+
+    # safety: print which account this deploys into
+    account_id = boto3.client("sts").get_caller_identity()["Account"]
+
+    # package: a ONE-LINE placeholder, not the agents
+    with zipfile.ZipFile(zip_buffer, "w") as zf:
+        zf.writestr("main.py", "# AgentCore Runtime entry point\n")
+    s3_client.put_object(Bucket=_S3_BUCKET, Key=artifact_key, Body=zip_buffer.getvalue())
+
+    # deploy: the one real call
+    response = agentcore_control.create_agent_runtime(
+        agentRuntimeName=runtime_name,
+        roleArn=RUNTIME_CONFIG["roleArn"],
+        networkConfiguration={"networkMode": "PUBLIC"},
+        protocolConfiguration={"serverProtocol": "MCP"},
+        agentRuntimeArtifact={"codeConfiguration": {
+            "code": {"s3": {"bucket": _S3_BUCKET, "prefix": artifact_key}},
+            "runtime": "PYTHON_3_12",
+            "entryPoint": ["main.py"],
+        }},
+        environmentVariables=RUNTIME_CONFIG["environmentVariables"],
+    )
+    return response["agentRuntimeArn"]
+```
+
+Four things to take from this, in order of how much they matter.
+
+**This is `direct_code_deploy`.** A zip on S3, `runtime: PYTHON_3_12`, no container, no CodeBuild, no
+ECR. It's the exact route the prior course found to be the only one that works in the Vocareum account
+— and the demo uses it by default, without the CLI. **It will run in the lab account.** The Node CLI /
+Node 20 concern from the concept notes doesn't apply: the demo calls boto3 directly and never touches
+`agentcore` CLI at all, despite the written walkthrough saying it does.
+
+**The deployed artifact is a comment.** `main.py` contains the single line `# AgentCore Runtime entry
+point`. No agents, no tools, no Strands, no model calls. The runtime that reaches `READY` is an empty
+Python process. The three agents in `AGENT_DEFINITIONS` — Router, Analyzer, Responder — exist as a
+*list of dictionaries used for cost estimation*; none of them is packaged. The code's own comment is
+candid: *"a real project would zip and upload your actual agent code here."* So the runtime ARN the
+narration calls "the permanent identifier for the top layer of your diagram, now live on AWS" identifies
+a running placeholder.
+
+**The idempotency check is good practice and the account print is better.** Reusing an existing
+runtime by name means a rerun doesn't create a second one; printing the account before creating
+resources is the check this course's `context.md` has been asking for since Module 5. Both are real.
+
+**The guardrail is not attached to the runtime — and the narration says it is.** This is the most
+important correction in the module, because the module is *about* enforcing controls at the runtime
+boundary.
+
+### The guardrail: what the narration says vs. what the code says
+
+The narration: *"The guardrail is injected via a `before-call` event hook on the boto3 client. This is a
+standard boto3 extensibility pattern. It fires before the request is serialized and adds the guardrail
+parameter to the API call."*
+
+The code's own comment, in `deploy_to_agentcore`:
+
+> *"Where do guardrails go? NOT on the runtime itself — the `create_agent_runtime` API has no guardrail
+> parameter. Instead, each agent applies the guardrail at the moment it calls the model
+> (`bedrock-runtime invoke_model` with a `guardrailIdentifier`). We print it here so you can confirm which
+> guardrail your agents are configured to use."*
+
+There is no `register_event`, no `before-call`, no hook anywhere in the file. `RUNTIME_CONFIG` has a
+`guardrailConfiguration` key that `main()` prints in section 1 — and that `deploy_to_agentcore` **never
+passes to the API**, because the API won't accept it. The guardrail ID goes into the runtime as an
+**environment variable**, for the (nonexistent) agent code to read and apply itself.
+
+So the module's own headline — *"configure secure runtime environments that... attach necessary
+compliance guardrails"* — is not what happens. The guardrail is **not a runtime-level control**. It's a
+string in the environment that application code is trusted to honour. Which is exactly the situation
+Module 9 left us in, where the application called the guardrail and threw the result away. Nothing at
+the runtime layer prevents a future `main.py` from ignoring `GUARDRAIL_ID` entirely.
+
+> **Note:** this isn't the demo author's mistake — it's an accurate description of a real limitation,
+> and the comment says so plainly. The mistake is the narration's, which describes a hook that would
+> make the guardrail runtime-enforced and that doesn't exist. The lesson to carry: **before trusting a
+> "runtime-attached" control, check whether the runtime API actually accepts it.** If the control arrives
+> as an environment variable, it's an application control wearing a platform badge.
+
+### The six-step pipeline is a list of strings
+
+``` Python
+DEPLOYMENT_PIPELINE = [
+    {"step": 1, "name": "Build & Test Agents",      "command": "python -m pytest tests/ -v",                      "gate": "All tests pass"},
+    {"step": 2, "name": "Create/Update Guardrail",  "command": "aws bedrock create-guardrail ...",                 "gate": "Guardrail version promoted from DRAFT"},
+    {"step": 3, "name": "Deploy AgentCore Runtime", "command": "aws bedrock-agentcore create-agent-runtime ...",   "gate": "Runtime status = ACTIVE"},
+    {"step": 4, "name": "Configure Memory",         "command": "aws bedrock-agentcore create-memory ...",          "gate": "Memory service healthy"},
+    {"step": 5, "name": "Enable Observability",     "command": "aws cloudwatch put-dashboard ...",                 "gate": "Dashboard visible, logs flowing"},
+    {"step": 6, "name": "Smoke Test",               "command": "python smoke_test.py --endpoint $RUNTIME_ENDPOINT --count 10", "gate": "10/10 claims processed, latency < 5s P99"},
+]
+```
+
+The narration: *"these are real commands. You could copy them into a GitHub Actions workflow today. The
+gates are the checkpoints that prevent a broken deploy from going live."*
+
+`main()` does this with the list:
+
+``` Python
+for step in DEPLOYMENT_PIPELINE:
+    print(f"\n  Step {step['step']}: {step['name']}")
+    print(f"    {step['description']}")
+    ...
+```
+
+**Nothing executes a command. Nothing evaluates a gate.** There's no `subprocess`, no `os.system`,
+no check of any condition. The pipeline is printed. The one real deployment — `deploy_to_agentcore()` —
+runs separately in section 6, and it corresponds to step 3 alone. Steps 1, 2, 4, 5, and 6 don't happen:
+no tests run, no guardrail version is created, no memory resource is made, no dashboard is put, no
+smoke test fires. The gate "10/10 claims processed, latency < 5s P99" is a string.
+
+Which is fine for a walkthrough — but "you could copy them into GitHub Actions today" deserves a closer
+look at the strings themselves:
+
+- Step 1 references `tests/` — **there is no tests directory in the lab.**
+- Step 2's `create-guardrail` creates a *new* guardrail; it doesn't version an existing one, and the
+  gate says "promoted from DRAFT." The command for that is `create-guardrail-version`.
+- Step 4's `create-memory --memory-strategy SESSION_SUMMARY` isn't the CLI's actual argument shape.
+- Step 6 references `smoke_test.py` — **doesn't exist.**
+
+So they're not copyable as written. They're illustrations of what each step's command would be shaped
+like. The gating *concept* — don't advance until a verifiable condition passes — is correct and
+important. The implementation is a slide.
+
+### Monitoring: a dictionary, with the right design in it
+
+`MONITORING_STRATEGY` defines four dashboard widgets (invocations, P50/P99 latency, error rate,
+guardrail blocks by policy), two alarms, and X-Ray config. Like the pipeline, it's a dictionary that
+`main()` prints; `deploy_to_agentcore` doesn't call `put_dashboard` or `put_metric_alarm`. The code's
+comment: *"X-Ray tracing and the custom dashboard are set up separately through the CloudWatch / X-Ray
+APIs."* They aren't, in this file.
+
+But the *design* in the dictionary is worth recording, because it's the correct shape:
+
+``` Python
+"alarms": [
+    {"name": "HighErrorRate", "metric": "AgentCore/Errors", "threshold": 0.05, "period": 300,
+     "action": "SNS -> kill-switch-topic -> Lambda disables runtime"},
+    {"name": "HighLatency",   "metric": "AgentCore/Latency", "stat": "p99", "threshold": 10.0, "period": 300,
+     "action": "SNS -> ops-team-pager"},
+],
+"xray_tracing": {"enabled": True, "sampling_rate": 0.05, "annotations": ["claim_type", "agent_name", "model_id"]},
+```
+
+Two alarms with **different kinds of action**, and the distinction is the lesson. Error rate over 5% is
+*unambiguous* — something is broken — so it drives **automation**: SNS → Lambda → disable the runtime.
+That's Module 9's kill switch, now triggered by a CloudWatch alarm instead of an in-process counter,
+which makes it fleet-wide. P99 latency over 10s is *ambiguous* — could be load, could be a slow
+dependency, could be fine — so it drives a **human**: page the on-call. The narration's line is
+exactly right: ***"monitoring without alarms is just watching; alarms without automation are just
+notifications."* Automate the clear-cut case, escalate the judgment call.**
+
+### What X-Ray is, and why a multi-agent system needs it
+
+The course mentions X-Ray in three modules and never says what it is. Here's the gap it fills, built up
+from the problem.
+
+**The problem: a log line tells you *that* something was slow, not *where*.** Suppose a claim takes 12
+seconds to process and the P99 alarm fires. CloudWatch Logs can show you the request came in at
+14:02:01 and the response left at 14:02:13. That's it. Inside those twelve seconds, the request went
+through three agents, each of which made a model call, and the Analyzer also hit a Knowledge Base and
+DynamoDB. Which of those took the time? The logs from each component are separate streams with separate
+timestamps; nothing ties "this Bedrock call" to "that incoming claim." You'd be correlating by timestamp
+and hoping only one request was in flight.
+
+**Distributed tracing solves this by giving each request an ID that follows it everywhere.** When a
+request enters the system it gets a **trace ID**. Every component that handles it — and every call it
+makes to a downstream service — records its own timing *tagged with that same trace ID*. X-Ray collects
+all of those records and reassembles them into one picture of one request. The pieces have names:
+
+| Term | What it is | In the claims system |
+|---|---|---|
+| **Trace** | the complete record of one request, end to end | one claim, from arrival to drafted response |
+| **Segment** | one component's record of its share of the work — host, start/end time, errors | the Router's segment, the Analyzer's segment, the Responder's segment |
+| **Subsegment** | a finer slice inside a segment: a downstream call, or a specific function you chose to time | inside the Analyzer's segment: the Bedrock `invoke_model` call, the KB `retrieve()` call, the DynamoDB read |
+| **Service graph / trace map** | X-Ray's rendering of all traces as a diagram of nodes (services) and edges (calls), with latency and error rates on each | a picture showing Router → Analyzer → Responder, with Bedrock, the KB, and DynamoDB hanging off the Analyzer |
+| **Annotation** | an indexed key/value you attach to a segment so you can *filter* traces by it | `claim_type`, `agent_name`, `model_id` |
+| **Sampling** | recording only a fraction of requests, to bound cost | 5% here |
+
+The result for the 12-second claim looks like this — one trace, laid out on a timeline:
+
+```
+  trace 1-6a3f...   total 12.1s
+  ├─ ClaimsRouter          0.0s ───▌ 0.4s
+  │    └─ bedrock invoke_model (nova-lite)  ▌ 0.3s
+  ├─ ClaimsAnalyzer        0.4s ───────────────────────────────────────▌ 11.2s   ← here
+  │    ├─ bedrock-agent retrieve (claims KB)   ▌ 0.6s
+  │    ├─ dynamodb get_item                    ▌ 0.1s
+  │    └─ bedrock invoke_model (claude-sonnet) ──────────────────────▌ 10.3s   ← here
+  └─ ClaimsResponder      11.2s ──▌ 12.1s
+       └─ bedrock invoke_model (nova-pro)     ▌ 0.8s
+```
+
+Now the question answers itself. The Analyzer took 10.8 of the 12 seconds, and 10.3 of *that* was a
+single Sonnet call. Not the KB, not DynamoDB, not the Router. You know where to look, and you knew it in
+one glance rather than by cross-referencing four log streams. **That is the entire value of tracing: it
+turns "the system is slow" into "this call in this component is slow."**
+
+**Why this matters more for agents than for ordinary microservices.** A conventional web request might
+touch three services in a fixed order. A multi-agent request touches three *model calls*, each of which
+is slow (seconds, not milliseconds), variable (the same prompt doesn't take the same time twice), and
+expensive. When the P99 alarm fires you urgently need to know *which model* — because the fix is
+different for each: a slow Nova Lite call is probably throttling; a slow Sonnet call might be a prompt
+that's grown too long. Without per-call timing you're guessing.
+
+**How the pieces in the demo's config map onto this.**
+
+*`"enabled": True`* — the runtime's execution role has `xray:PutTraceSegments` and
+`xray:PutTelemetryRecords` (it's in `stack.yaml`), which is the permission to *send* segments. Actually
+emitting them requires instrumenting the code — wrapping the Bedrock client and the agent handlers with
+the X-Ray SDK so they record segments. The placeholder `main.py` does none of this, so **no traces would
+be produced by what's deployed.** The permission is there; the instrumentation isn't.
+
+*`"sampling_rate": 0.05`* — record one request in twenty. Every traced request costs money to store and
+index, and at 10,000 claims a day, tracing all of them is 10,000 traces daily for a pattern you'd see
+just as clearly in 500. Sampling trades completeness for cost. The trade is safe because latency
+problems are *statistical* — if the Analyzer is slow, it's slow in 5% of requests too. What sampling
+loses is the ability to pull up *a specific* customer's request after the fact, since 95% of them were
+never recorded. If that matters (compliance investigation, a VIP complaint), you raise the rate or
+force-trace by rule.
+
+*`"annotations": ["claim_type", "agent_name", "model_id"]`* — this is the part that makes the 5% useful.
+An annotation is a tag on the segment that X-Ray **indexes**, so you can write a filter like
+`annotation.agent_name = "ClaimsAnalyzer" AND annotation.model_id = "claude-sonnet" AND responsetime > 8`
+and get back exactly the slow Sonnet traces. Without annotations you have 500 traces a day and no way
+to slice them except by hand. With them, "which agent is the P99 problem" is a query. Choose annotations
+by asking *what will I want to filter by when something is wrong* — and `agent_name` × `model_id` is
+precisely the pair that distinguishes the three agents from each other.
+
+> **Note:** annotations are indexed and searchable; **metadata** (a sibling concept) is stored on the
+> segment but *not* indexed — you can see it when you open a trace, but you can't filter by it. Put
+> the dimensions you'll query on in annotations, and anything you merely want to see (a request ID, a
+> truncated prompt) in metadata. X-Ray limits annotations to 50 per segment; metadata is freer.
+
+**How X-Ray relates to the other monitoring pieces.** They answer different questions:
+
+| Tool | Question it answers | Granularity |
+|---|---|---|
+| **CloudWatch Metrics / dashboard** | *Is* something wrong? How many invocations, what's the P99, what's the error rate — right now and over time | aggregate, across all requests |
+| **CloudWatch Alarms** | Has a metric crossed a line, and what should happen? | a threshold on an aggregate |
+| **CloudWatch Logs** | What did a component print? | per component, per line, no cross-component linkage |
+| **X-Ray traces** | *Where* in one request's path did the time or the error go? | per request, across every component it touched |
+
+The workflow runs top to bottom: the dashboard shows P99 climbing, the alarm fires, you open X-Ray
+filtered to slow traces, and the trace shows you the Sonnet call. Logs are where you go *after* X-Ray
+tells you which component to read logs for. The demo configures the first two as a dictionary and the
+fourth as a permission; none of it is wired up, but the design is the right one.
+
+> **Note:** from the prior course's experience in the Vocareum account — X-Ray trace *delivery* fails
+> validation there because Application Signals' `StartDiscovery` is denied for the `voclabs` role. The
+> execution-role permissions are fine; the account-level feature isn't enabled. So even with real
+> instrumentation, traces may not appear in that account. CloudWatch Logs and Metrics work. Don't
+> re-diagnose it if traces are missing.
+
+The X-Ray **annotations** matter more than the sampling rate. `claim_type`, `agent_name`, `model_id` on
+every trace means you can filter traces to "all slow requests that went through ClaimsAnalyzer on
+Sonnet" — which is how you find out *which* of three agents is the P99 problem. 5% sampling keeps the
+cost bounded; annotations make the 5% useful.
+
+### Cost: the one section that fully computes
+
+`estimate_monthly_costs` multiplies `requests_per_day × tokens_per_request × 30 × per-token price` for
+each agent and adds flat infra (DynamoDB ~$25, CloudWatch ~$15, X-Ray ~$5). The narration's result:
+**~$2,000/month at 10K req/day, with ClaimsAnalyzer on Sonnet at ~$1,400 of it.**
+
+Two things the number teaches. First, **the Analyzer handles 30% of requests and generates 70% of the
+cost** — 3,000 req/day at 2,000 tokens on the expensive model. That's where any optimisation effort
+goes; shaving Router tokens is noise. Second, the **60% saving versus all-Sonnet** is Module 2's
+model-task matching priced out at scale. The narration's conclusion — *"model selection is the most
+impactful decision you make in a production deployment"* — is supported by its own arithmetic.
+
+> **Note:** as with Module 2, the pricing constants are reference figures baked into the file. Re-derive
+> against current Bedrock pricing before quoting the number anywhere real.
+
+### `PUBLIC` network mode, and what the written text admits
+
+`RUNTIME_CONFIG` sets `networkMode: PUBLIC`. The module's first learning outcome is *"enforce
+internal-only traffic."* The written walkthrough concedes the gap: *"The lab uses PUBLIC network mode...
+A production VPC deployment also requires private subnets and security groups."* So the one security
+control the module leads with — network isolation — is the one the demo doesn't configure. Reasonable
+for a lab; worth knowing the demo's "secure runtime" is publicly reachable.
+
+### Two descriptions, one code
+
+The spoken narration and the written walkthrough describe different deployment mechanisms. The
+narration says boto3 `create_agent_runtime` with a zip on S3 and a `before-call` hook; the written text
+says `agentcore deploy` via the AgentCore CLI, managed by CloudFormation. **The code is the narration's
+version minus the hook.** It's boto3, direct-code, no CLI. The written walkthrough describes a different
+implementation — possibly an earlier or later draft of the lab — and its `agentcore status` instruction
+won't reflect a runtime the CLI didn't create.
+
+## Six things to carry forward
+
+1. **Follow the data from config to API call.** `RUNTIME_CONFIG["guardrailConfiguration"]` is printed
+   and never sent. The pipeline list is printed and never run. The monitoring dict is printed and never
+   applied. Printing a config is not deploying it; this demo deploys one thing and prints five.
+2. **"Attached at runtime" means the runtime API accepts it.** `create_agent_runtime` has no guardrail
+   parameter. A guardrail ID in an environment variable is an application control, and the application
+   can ignore it — Module 9 showed one that did.
+3. **Direct-code deploy is the route that works here.** Zip on S3, `PYTHON_3_12`, boto3. No container,
+   no CodeBuild, no Node CLI. Same finding as the prior course; this demo arrives at it by default.
+4. **Automate the unambiguous alarm, page on the ambiguous one.** Error rate → Lambda kills the runtime.
+   P99 latency → human. The action type encodes how confident you are in the signal.
+5. **Annotate traces with the dimensions you'll filter by.** `agent_name` and `model_id` on every X-Ray
+   trace is what turns "P99 is high" into "P99 is high in the Sonnet agent."
+6. **Find the 70%.** One agent on 30% of traffic drove 70% of cost. Optimisation effort goes where the
+   money is, and the estimate tells you where that is before you deploy.
+7. "monitoring without alarms is just watching; alarms without automation are just
+notifications."* Automate the clear-cut case, escalate the judgment call.
+
+## Key terms
+
+- **AgentCore Runtime** — the serverless hosting environment for agent code; the "Runtime" side of
+  Module 1's harness-vs-Runtime split. Created with `create_agent_runtime`.
+- **Direct code deploy** — packaging agent code as a zip on S3 and pointing the runtime at it; no
+  container build. The path this demo uses.
+- **Network mode** — `PUBLIC` (internet-reachable) vs VPC (private subnets, security groups). The demo
+  uses `PUBLIC`.
+- **Server protocol** — how the runtime is invoked; `MCP` here.
+- **Execution role** — the IAM role the runtime assumes; scopes what deployed agents can call.
+- **CloudFormation exports** — named stack outputs other code can look up by name, so no IDs are
+  hardcoded and the same script targets any environment.
+- **Deployment gate** — a verifiable pass/fail condition between pipeline steps. Correct concept; not
+  implemented in this demo.
+- **Smoke test** — a small set of real requests through the production endpoint after deploy, to
+  confirm it works end to end. Named, not run.
+- **Alarm action** — what a CloudWatch alarm does when it fires: SNS to a Lambda (automation) or to a
+  pager (escalation).
+- **Trace annotation** — key/value pairs attached to an X-Ray trace, enabling filtering by dimensions
+  like agent or model.
