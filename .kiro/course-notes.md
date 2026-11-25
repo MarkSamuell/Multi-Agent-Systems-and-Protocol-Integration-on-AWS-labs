@@ -4291,8 +4291,53 @@ notifications."* Automate the clear-cut case, escalate the judgment call.**
 
 ### What X-Ray is, and why a multi-agent system needs it
 
-The course mentions X-Ray in three modules and never says what it is. Here's the gap it fills, built up
-from the problem.
+The course mentions X-Ray in three modules and never says what it is. Start with the plain answer.
+
+**AWS X-Ray is a standalone AWS service** — its own console, its own API, its own pricing, like DynamoDB
+or S3. It does one job: collect timing and error data about requests as they pass through your
+application, and show you where each request spent its time. Over the last few years AWS has moved its
+UI into the CloudWatch console under "Application Signals," so it often *reads* as a CloudWatch feature,
+but it's a separate service that CloudWatch now displays. When the course says "X-Ray tracing," it
+means: use this service to record per-request timing.
+
+**It is three things working together**, and the one people miss is the middle one:
+
+| Part | What it is | Where it runs |
+|---|---|---|
+| **The X-Ray service** | an AWS backend that receives small JSON timing records, stores them, groups the ones that belong to the same request, and renders them as timelines and a service map | AWS, managed |
+| **The X-Ray SDK** | a library you add to your code (`pip install aws-xray-sdk`). It generates the trace ID, starts and stops timers around the work you tell it to watch, and writes the JSON records. **Nothing is traced unless this is in your code** | inside your application process |
+| **The X-Ray daemon** | a small background process. The SDK hands it records over local UDP; it batches them and uploads to the service every second or so, so your request isn't slowed by an API call per record | alongside your app — built into Lambda and AgentCore, run by you on a plain server |
+
+So "enabling X-Ray" is not one switch. The *service* is always there. The *daemon* is present on
+AgentCore. The *SDK* has to be in your code — wrapping your boto3 clients so every AWS call is recorded,
+and/or decorating your own functions so they become timed segments. The demo grants the IAM permission
+to send records and does none of the instrumentation, which is why no traces would appear.
+
+**How one request flows through it:**
+
+```
+  your code (Analyzer)                    X-Ray daemon            X-Ray service
+  ────────────────────                    ────────────            ─────────────
+  request arrives with header
+    X-Amzn-Trace-Id: 1-6a3f...   ◄── same ID the Router used
+  SDK: begin segment "ClaimsAnalyzer"
+    boto3 invoke_model(...)        ← client is wrapped by the SDK
+    SDK: subsegment "bedrock" 10.3s
+  SDK: end segment, 11.2s
+  SDK: write JSON record ──UDP──►  buffer
+                                    every ~1s, batch ──HTTPS──►  store, index by trace ID,
+                                                                  stitch into one trace,
+                                                                  update the service map
+                                                       you open the console → the timeline below
+```
+
+**The trace ID is the entire mechanism.** When the Router calls the Analyzer, it passes the ID along in
+the `X-Amzn-Trace-Id` header. The Analyzer's SDK reads it and stamps its own record with the *same* ID.
+Three separate processes emit three separate JSON documents; X-Ray assembles them into one trace because
+they share that ID. That is what "distributed" tracing means — the pieces are produced in different
+places and joined afterwards by a key.
+
+Now the problem it solves, and why it matters here.
 
 **The problem: a log line tells you *that* something was slow, not *where*.** Suppose a claim takes 12
 seconds to process and the P99 alarm fires. CloudWatch Logs can show you the request came in at
