@@ -4543,3 +4543,195 @@ notifications."* Automate the clear-cut case, escalate the judgment call.
   pager (escalation).
 - **Trace annotation** — key/value pairs attached to an X-Ray trace, enabling filtering by dimensions
   like agent or model.
+
+## The exercise: VectraBank — same deployment, stricter configuration
+
+Exercise files: `lab_10/vectrabank_architecture.py`, `lab_10/stack.yaml`, `lab_10/deploy_stack.py`. The
+narration's own thesis for this exercise is the right one: *"the pattern is the same; the configuration
+reflects the domain."* `deploy_to_agentcore` is structurally identical to the demo's — same placeholder
+zip, same `create_agent_runtime` call, same print-only pipeline and monitoring — and every difference
+between the two labs lives in dictionaries. That's the lesson, and it also means every caveat from the
+demo section applies unchanged: the artifact is a comment, the guardrail is an environment variable, the
+pipeline and alarms are printed.
+
+What *is* different, and what it teaches:
+
+### The guardrail is domain-appropriate this time
+
+`lab_10/stack.yaml` creates `lesson-10-exercise-guardrail` with Module 9's **trading** guardrail config:
+three financial PII types blocked (card, SSN, bank account), three denied topics (`insider-trading`,
+`trading-recommendations`, `competitor-disparagement`), profanity. For a financial advisory runtime, those
+are the right rules. The demo's insurance-claims runtime got the *healthcare* guardrail with a
+`prescriptions` topic; the exercise got the one that matches its domain. Small thing, but it's the
+difference between a guardrail that will fire on real traffic and one that never will.
+
+### VPC: the headline difference that isn't in the code
+
+The narration opens on it: *"VPC instead of public is the key difference from the demo... Customer
+financial data never crosses the public internet. This is non-negotiable for a regulated financial
+institution."* The code:
+
+``` Python
+# In production: VPC mode with real subnet/security group IDs.
+# Lab uses PUBLIC mode — no VPC resources provisioned here.
+"networkMode": "PUBLIC",
+```
+
+**The exercise deploys to `PUBLIC`**, identical to the demo. The written walkthrough says so plainly
+("the lab uses PUBLIC network mode because of sandbox limits"); the narration says so a minute after
+calling VPC the key difference. No VPC, subnets, or security groups are created by `stack.yaml`. The
+"non-negotiable" control for a regulated financial institution is negotiated away for the lab.
+
+That's a reasonable lab constraint. What's worth keeping is the *pattern* the narration describes for
+doing it properly: **the VPC subnet and security-group IDs would come from CloudFormation exports**, the
+same way the role ARN and bucket name do — exported from a networking stack, discovered by the deploy
+script, never hardcoded. The code comment says exactly this. So the exercise teaches the correct
+mechanism for VPC deployment and then doesn't exercise it. Same as the demo's pipeline: right shape, not
+run.
+
+> **Note:** when you do configure VPC mode, the runtime loses public internet access by definition —
+> which means it also loses the ability to reach Bedrock, DynamoDB, and the Knowledge Bases unless you
+> add **VPC endpoints** for each service. "Private VPC" is not a one-line change from `PUBLIC`; it's a
+> networking stack with an endpoint per AWS service the agents call. The exercise's `$10/month
+> VPC/Networking` infra line is the cost of those endpoints, and it's optimistic.
+
+### Four agents, one expensive one — and the arithmetic that justifies it
+
+| Agent | Model | Temp | Tokens/req | Req/day | Role |
+|---|---|---|---|---|---|
+| QueryRouter | Nova Lite | 0.0 | 400 | 10,000 | classify, route |
+| MarketDataRetriever | Nova Lite | 0.0 | — | — | pull market data from KB |
+| ComplianceRetriever | Nova Lite | 0.0 | — | — | fetch SEC/FINRA regulations from KB |
+| **FinancialAdvisor** | **Claude Sonnet 4.5** | 0.1 | **2,500** | **10,000** | synthesise retrievals into cited analysis |
+
+This is Module 8's multi-agent RAG shape — two retrievers feeding a synthesizer — with a router in front,
+sized for production. Three cheap, deterministic agents do the high-volume fetching; one expensive agent
+does the reasoning. **Every query ends at the Advisor**, so it runs at full volume on the most expensive
+model with the longest prompts.
+
+`estimate_monthly_costs` prices it: per-1,000-token rates, a 60/40 input/output split, × requests × 30
+days. Working the Advisor through by hand:
+
+```
+  2,500 tok × 10,000 req × 30 days   = 750,000,000 tokens/month
+  input  60% = 450M  →  450,000 × $0.003  = $1,350
+  output 40% = 300M  →  300,000 × $0.015  = $4,500
+  FinancialAdvisor                        ≈ $5,850 / month
+```
+
+Plus ~$40 for all three Nova Lite agents combined, plus infra ($50 DynamoDB, $30 for three KBs, $25
+CloudWatch + X-Ray, $10 VPC) = **≈ $6,000/month**. The narration's figure is right, and this is the one
+section of either lab where the printed number is fully computed from the printed inputs.
+
+The lesson in the arithmetic: **one agent is 97% of the bill.** Three cheap agents on Nova Lite cost less
+per month than a single day of the Advisor. The narration's warning — "run Sonnet for routing and
+retrieval too and you'd triple your bill" — is conservative; four Sonnet agents at these volumes would be
+closer to $20,000. Module 2's model-task matching, priced at scale, is not a 20% optimisation. It's the
+difference between a viable system and an unaffordable one.
+
+> **Note:** the written walkthrough shows the Advisor's model as `claude-sonnet-4-20250514`. The file
+> says `claude-sonnet-4-5-20250929-v1:0`, same as every other lab in the course. The written text is from
+> a different revision. Trust the file.
+
+### Stricter monitoring, and one genuinely new alarm
+
+| | Demo (insurance) | Exercise (finance) | Why |
+|---|---|---|---|
+| Error-rate alarm | 5% | **2%** | regulated — less tolerance for failed responses |
+| P99 latency alarm | 10 s | **8 s** | tighter SLA |
+| X-Ray sampling | 5% | **10%** | regulators can request audit trails for any transaction; keep more |
+| X-Ray annotations | `claim_type, agent_name, model_id` | + **`customer_tier`** | filter traces by premium vs standard customer when a VIP reports an issue |
+| Dashboard widgets | 4 | **6** | + RAG retrieval quality (are the KBs returning relevant regulations?) + kill-switch status (one glance, is it tripped?) |
+| Alarms | 2 | **3** | see below |
+
+The third alarm is the one with no demo equivalent:
+
+``` Python
+{"name": "GuardrailViolationSpike", "metric": "Guardrail/TotalBlocks",
+ "threshold": 50, "period": 300,                    # 50 blocks in 5 min
+ "action": "SNS -> security-team + rate-limit-increase"},
+```
+
+**Fifty guardrail blocks in five minutes is not fifty bad users; it's one attacker.** Normal traffic
+produces occasional blocks. A spike means someone is probing — trying variations to find what gets
+through. The response is correspondingly different from the other two alarms: not a page to *operations*
+(it's not an outage) and not a kill switch (the agent isn't malfunctioning), but a notification to the
+**security team** plus **automatic rate-limit tightening** to slow the probe while a human looks. This is
+Module 9's kill switch concept — a threshold on violations — reconsidered: the demo's kill switch *stopped
+the agent*; this alarm *stops the attacker* and keeps the agent up. For a system real customers depend
+on, that's the better response to an attack.
+
+The `RAG Retrieval Quality` widget is also worth a word. It tracks the average relevance score from the
+KB retrievers — which is Module 8's `score` field, aggregated over time. A declining average means the
+Knowledge Base content is going stale relative to what people ask, or the index needs resyncing. It's
+the only widget that monitors *answer quality* rather than *system health*, and it's the kind of metric
+you only think to add after you've watched a RAG system quietly degrade.
+
+### The operational runbook — the exercise's real addition
+
+The demo had no runbook. The exercise defines `OPERATIONAL_RUNBOOK` with four procedures, each an
+ordered list of operator-readable steps:
+
+| Runbook | When | What it makes you do |
+|---|---|---|
+| `deploy_new_version` | shipping a change | the gated pipeline, as steps a person follows |
+| `rollback` | a release goes wrong | revert to the last known-good runtime version |
+| `kill_switch_triggered` | the error-rate alarm fired and disabled the runtime | **diagnose before re-enabling** — see below |
+| `latency_investigation` | the P99 alarm fired | the X-Ray workflow: filter traces, find the slow component |
+
+The `kill_switch_triggered` runbook is the one the lesson singles out, and rightly. It forces the operator
+to answer one question before turning the agent back on: **is this an attack or a malfunction?** The two
+look identical from the alarm — error rate spiked, runtime disabled — and have opposite fixes:
+
+- **Adversarial attack** → tighten rate limits, investigate source IPs, *then* re-enable. Re-enabling
+  without this just invites the next wave.
+- **Agent malfunction** → review recent deploys, check model availability, roll back if needed. Rate
+  limiting does nothing for a bug.
+
+Re-enabling without diagnosing is the mistake the runbook exists to prevent. It's the human half of
+Module 9's one-way kill switch: the code has no reset path *on purpose*, and this is the procedure a
+person follows to decide whether resetting is safe.
+
+Like everything else in the file, the runbook is a dictionary that gets printed. But unlike the pipeline
+and alarms, **that's the correct form for a runbook**. A runbook is a document for a human to read under
+pressure, not code to execute. Printing it is deploying it.
+
+### Common mistakes the module names — checked
+
+| Named | What the code does |
+|---|---|
+| **Confusing lab and production networking** | the code is `PUBLIC` with a comment saying production is VPC. The mistake the module warns about is the one the module's own narration makes in its opening sentence |
+| **Over-provisioning models** | the cost function is the proof: 97% of spend is the one Sonnet agent, and it's the one that *needs* Sonnet. Nothing is over-provisioned |
+| **Deploying without a rollback plan** | the exercise has a `rollback` runbook; the demo had none. The module practices what it preaches here |
+
+## Five things to carry forward from the exercise
+
+1. **Same code, different dictionaries.** The deploy function didn't change between insurance and
+   finance. Everything domain-specific — models, thresholds, alarms, widgets, runbooks — is
+   configuration. That's the discipline Module 2 started with model IDs, now covering the whole
+   deployment.
+2. **"VPC" in the narration is `PUBLIC` in the code, and real VPC mode is a networking project.** Private
+   subnets, security groups, and a VPC endpoint for every AWS service the agents call. Budget for it;
+   the `$10/month` line won't cover it.
+3. **One agent can be 97% of the bill.** Work the arithmetic before deploying. If the expensive agent
+   can't be made cheaper, make sure nothing else is running on its model.
+4. **A violation spike is an attack, not an outage.** Alert security, throttle the source, keep the agent
+   up. Killing the runtime punishes your customers for someone else's probing.
+5. **Diagnose before you reset.** Attack and malfunction trip the same alarm and need opposite fixes. The
+   runbook is the code's missing reset path, done by a person who has answered that question first.
+
+## Key terms
+
+- **VPC (Virtual Private Cloud)** — an isolated network inside AWS; `networkMode: VPC` puts the runtime
+  in private subnets with no public internet path. Requires VPC endpoints to reach AWS services. The lab
+  uses `PUBLIC`.
+- **VPC endpoint** — a private route from a VPC to an AWS service (Bedrock, DynamoDB, S3) that doesn't
+  traverse the public internet. One per service, each with a cost.
+- **Operational runbook** — ordered, human-readable procedures for deploy, rollback, and incident
+  response. A document, not code; printing it is the right form.
+- **Guardrail violation spike** — a burst of blocks in a short window, read as a probing attack rather
+  than as individual bad requests. Response: notify security, tighten rate limits, keep the agent up.
+- **Customer tier annotation** — an X-Ray annotation letting you filter traces by customer class, so a
+  premium customer's complaint can be traced to how their specific requests were handled.
+- **RAG retrieval quality** — a dashboard metric tracking average KB relevance score over time; the one
+  widget that watches answer quality rather than system health.
