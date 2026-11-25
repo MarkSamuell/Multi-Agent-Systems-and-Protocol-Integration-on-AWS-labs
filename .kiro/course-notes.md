@@ -4289,6 +4289,37 @@ dependency, could be fine — so it drives a **human**: page the on-call. The na
 exactly right: ***"monitoring without alarms is just watching; alarms without automation are just
 notifications."* Automate the clear-cut case, escalate the judgment call.**
 
+### What P99 means, and why it's the number to alarm on
+
+**P99 is the 99th percentile of latency.** Take every request's response time over a window, sort them
+fastest to slowest, and find the value that 99% came in *under*. If P99 is 10 seconds, 99 of every 100
+requests finished in under 10 seconds, and 1 in 100 took longer.
+
+**Why not the average?** Because the average hides exactly the thing you're looking for. 1,000 claims:
+990 take 2 seconds, 10 take 60. Average: 2.6 seconds — looks healthy. But ten customers waited a full
+minute, and the average said nothing about them. P99 of the same set is 60 seconds, which is the truth:
+1% of users had a terrible experience. **Percentiles expose the tail; averages bury it.**
+
+| Percentile | Meaning | Tells you |
+|---|---|---|
+| **P50** (median) | half of requests were faster | the *typical* experience |
+| **P90** | 90% faster | where the slow tail begins |
+| **P99** | 99% faster | the worst experience a regular user hits; the standard alarm threshold |
+| **P99.9** | 999 in 1,000 faster | for very high traffic, where 1% is thousands of people |
+
+The dashboard widget is "latency P50/P99" — both, on purpose. P50 is what the system normally feels like;
+P99 is how bad the bad case is. A **widening gap** between them is a signal in itself: some subset of
+requests has started behaving differently from the rest, before the average moves at all.
+
+**Why P99 matters more for agents than for ordinary services.** LLM latency is inherently inconsistent.
+The same prompt takes 2 seconds or 9 depending on load, output length, and which model instance you hit.
+A retry adds a second of backoff. A tool call to a cold Knowledge Base adds more. The distribution has a
+long tail by nature, so the average is *especially* misleading here. The alarm — `P99 > 10s over 5
+minutes → page on-call` — says: *if the worst customer in every hundred is waiting over ten seconds, a
+human should look.* It pages rather than kills because high P99 isn't necessarily broken — it might be
+load — but it's always worth a look. Error rate, by contrast, is unambiguous, which is why *that* one
+drives automation.
+
 ### What X-Ray is, and why a multi-agent system needs it
 
 The course mentions X-Ray in three modules and never says what it is. Start with the plain answer.
