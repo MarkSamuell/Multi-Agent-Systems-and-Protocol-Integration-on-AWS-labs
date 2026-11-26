@@ -4735,3 +4735,336 @@ pressure, not code to execute. Printing it is deploying it.
   premium customer's complaint can be traced to how their specific requests were handled.
 - **RAG retrieval quality** — a dashboard metric tracking average KB relevance score over time; the one
   widget that watches answer quality rather than system health.
+
+# Module 11: The Gateway Pattern
+
+## The problem: every tool is baked in at build time
+
+Every tool in the course so far has been a `@tool`-decorated Python function defined inside the agent's
+builder. You write the function, you deploy the agent, the tool is part of the deployment. Add a tool,
+redeploy. Change an API, redeploy. For a supply-chain assistant that checks inventory, tracks shipping,
+contacts suppliers, and verifies quality — each a separate backend owned by a separate team — that
+coupling means the agent has to be rebuilt every time any of those teams ships a change.
+
+The **gateway pattern** moves the tools *out* of the agent into a central registry. Backends register
+themselves with the gateway; the agent asks the gateway what's available and calls through it. Three
+operations, which the course names **register, discover, invoke**:
+
+```
+            User query
+                │
+                ▼
+     ┌─────────────────────┐
+     │  Supply Chain Agent │   Nova Lite, temp 0.1 — pick the right tool predictably
+     └──────────┬──────────┘
+                │ "I need inventory_api"
+                ▼
+     ┌─────────────────────┐
+     │      GATEWAY        │   register_target()  ← backends sign up
+     │   (central registry)│   discover_tools()   ← agent asks what exists
+     │                     │   invoke_tool()      ← agent calls through, gateway routes
+     └──┬──────┬──────┬────┘
+        ▼      ▼      ▼      ▼
+     Inventory Shipping Supplier  ╌Quality╌   ← four Lambdas; the dashed one is "added at runtime"
+```
+
+The agent never touches a Lambda directly. It names a tool; the gateway resolves and invokes. That single
+chokepoint is what the module says makes the pattern valuable: **one place for auth, one place for
+observability, one place to add or remove a tool without touching the agent.**
+
+Two claims the module makes that need checking against the code: that tools are *discovered
+dynamically* rather than hardcoded, and that a tool added mid-run reaches the agent *without code
+changes*. One is partly true; one is not.
+
+## The infrastructure
+
+`lab_11/Demo/stack.yaml` creates six resources — the first stack in the course with Lambda functions:
+
+| Resource | What it is |
+|---|---|
+| **Four Lambda functions** — `lesson-11-demo-{inventory, shipping, supplier, quality-inspection}` | Python 3.11, inline `ZipFile` code, each holding a small hardcoded dict and returning one item or all items as JSON |
+| **Lambda execution role** | `AWSLambdaBasicExecutionRole` only — CloudWatch Logs, nothing else |
+| **Gateway role** `lesson-11-demo-agentcore-role` | trusts `bedrock-agentcore.amazonaws.com`; grants `lambda:InvokeFunction` scoped to `function:lesson-11-demo-*` |
+
+The Gateway role's scoping is worth noticing — it's the right shape. The gateway can invoke *only*
+Lambdas with this project's prefix, so a misconfigured target can't be pointed at some other function in
+the account. That's the "centralized auth" the module talks about, done in IAM.
+
+The Lambdas are deliberately trivial: WIDGET-002 Copper Wire has 2,000 in stock against a 3,000
+reorder point; SHIP-102 is delayed by weather; WIDGET-002's quality inspection *failed* at 8% defect
+rate. The data exists so the agent has something to report; the Lambdas exist so there's a real backend
+to route to.
+
+## `LambdaGateway`: the pattern in local Python
+
+The demo teaches the pattern with a Python class first, then swaps in the real service. The class has
+three methods, and each is annotated with the AgentCore Gateway operation it stands in for:
+
+``` Python
+class LambdaGateway:
+    def __init__(self, name, description):
+        self.targets = {}            # name → {description, function_name, target_type}
+        self.invocation_log = []
+
+    def register_target(self, name, description, function_name, target_type="lambda"):
+        """Production: agentcore.create_gateway_target()"""
+        self.targets[name] = {"description": description, "function_name": function_name, ...}
+
+    def discover_tools(self, query=None) -> list[dict]:
+        """Production: MCP list_tools"""
+        # return registered tools, optionally filtered by query
+
+    def invoke_tool(self, tool_name, params) -> dict:
+        """Production: MCP tool_call"""
+        target = self.targets[tool_name]
+        response = lambda_client.invoke(FunctionName=target["function_name"],
+                                        InvocationType="RequestResponse",
+                                        Payload=json.dumps(params))
+        result = json.loads(response["Payload"].read())
+        self.invocation_log.append({"tool": tool_name, "params": params, "result_status": result.get("status")})
+        return result
+```
+
+| `LambdaGateway` method | AgentCore Gateway equivalent | What it does |
+|---|---|---|
+| `register_target` | `create_gateway_target` | add a backend to the registry with a name and description |
+| `discover_tools` | MCP `list_tools` | return what's registered |
+| `invoke_tool` | MCP `tool_call` | look up the target, invoke its Lambda via boto3, log it |
+
+`invoke_tool` is the real work. It's the only place in the agent's path that calls `boto3`, which is
+what makes the invocation log complete — every tool call, whichever Lambda handled it, is one entry.
+That's the "centralized observability" claim, and it holds: the log at the end of the run shows every
+call with tool name, Lambda, and status.
+
+## The agent: what's dynamic and what isn't
+
+``` Python
+def build_supply_chain_agent(gateway: LambdaGateway) -> Agent:
+    model = BedrockModel(model_id=NOVA_LITE_MODEL, region_name=AWS_REGION, temperature=0.1)
+
+    # DYNAMIC: the tool list in the prompt comes from the registry
+    available_tools = gateway.discover_tools()
+    tool_list = "\n".join(f"  - {t['name']}: {t['description']}" for t in available_tools)
+    system_prompt = f"""You are a supply chain management agent. You have access to the following
+tools via AgentCore Gateway:
+
+{tool_list}
+
+Use the appropriate tool for each query..."""
+
+    # STATIC: four @tool shims, defined here, always
+    @tool
+    def check_inventory(item_id: str) -> str:
+        result = gateway.invoke_tool("inventory_api", {"item_id": ...})
+        return json.dumps(result, indent=2)
+
+    @tool
+    def track_shipment(tracking_id: str) -> str:   ...   # → "shipping_api"
+    @tool
+    def lookup_supplier(supplier_id: str) -> str:  ...   # → "supplier_api"
+    @tool
+    def inspect_quality(item_id: str) -> str:      ...   # → "quality_inspection_api"
+
+    # STATIC: a hardcoded list of exactly four
+    return Agent(model=model, system_prompt=system_prompt,
+                 tools=[check_inventory, track_shipment, lookup_supplier, inspect_quality])
+```
+
+**The system prompt is dynamic.** `discover_tools()` runs every time the agent is built, and the tool
+descriptions in the prompt come from the registry. Register a fifth target and rebuild the agent, and the
+prompt will list five tools. That part is genuinely what the module describes.
+
+**The tools themselves are not.** Four `@tool` functions are defined by hand inside the builder,
+including `inspect_quality` — the one the diagram draws with a dashed border as "added dynamically." And
+`tools=[check_inventory, track_shipment, lookup_supplier, inspect_quality]` is a literal list of four.
+Register a fifth target and rebuild the agent: the prompt will *describe* five tools, and the agent will
+*have* four. The model would see a tool name in its instructions that it has no function for.
+
+So "the agent discovers tools at runtime" is true of the **descriptions** and false of the
+**callables**. Each Strands tool is still a Python function wired in at build time, exactly as in every
+previous module; the gateway sits *behind* those functions, not in place of them. What the gateway
+abstracts is *which Lambda* a given tool calls, not *which tools exist*.
+
+> **Note:** this is a limitation of using Strands `@tool` as the agent-side binding, not of the gateway
+> idea. Real dynamic tooling needs the agent to consume the gateway's `list_tools` response and build
+> callable tools from the returned schemas — which is exactly what an MCP client does, and what the
+> production AgentCore Gateway serves over its MCP endpoint. The local `LambdaGateway` simulation stops
+> short of that: it simulates the *registry* but keeps the *binding* static.
+
+## "Added dynamically, no code changes" — the order of operations
+
+The narration: *"the quality inspection tool did not exist when the first three queries ran. We never
+changed a line of agent code. The agent did not need to know the tool existed when it started."*
+
+`main()`, in order:
+
+``` Python
+gateway = LambdaGateway(...)
+gateway.register_target("inventory_api", ...)
+gateway.register_target("shipping_api", ...)
+gateway.register_target("supplier_api", ...)
+print("Registered 3 targets")
+
+print("Adding Quality Inspection API (NO code changes)...")
+gateway.register_target("quality_inspection_api", ...)        # ← registered HERE
+print("4 tools available")
+
+for test in TEST_QUERIES:                                       # ← queries start HERE
+    run_agent_with_retry(lambda: build_supply_chain_agent(gateway), test["query"])
+```
+
+**All four targets are registered before the first query runs.** The quality tool is added between
+"print 3" and "print 4," and then every agent — including the one for query 1 — is built against a
+four-target registry. Nothing is added mid-run. The diagram's dashed border and the narration's "did not
+exist when the first three queries ran" describe a sequence the code doesn't perform.
+
+And the "no code changes" claim has the same problem as the dynamic-tools claim: `inspect_quality` is a
+`@tool` function in the agent builder. It *is* agent code. Someone wrote it, with its parameter name and
+its `"quality_inspection_api"` string, before the demo ran. The *registration* is one line and needs no
+code change; the *binding* needed a function.
+
+What the demo does prove is narrower and still worth having: **the prompt tracks the registry.** A fresh
+agent built after a registration sees the new description without anyone editing a prompt string. That's
+real, and it's what makes the agent choose `inspect_quality` for query 4 — the description "quality
+inspection results, defect rates, pass/fail status" is in its instructions, so semantic routing finds it.
+
+> **Note:** compare Module 2 (Carol's laptop retry that never fires), Module 6 (recovery nothing
+> triggers), Module 9 (an output guardrail whose verdict is dropped), Module 10 (a pipeline that prints).
+> The pattern repeats: the mechanism is present, the narration describes it operating, and the operation
+> doesn't happen in the shown run. Here it's milder — the pattern *would* work if the registration were
+> moved below query 3 and a fifth tool were really absent from the list — but as shipped, "dynamic" is a
+> property of the prompt string and nothing else.
+
+## The four queries
+
+| # | Query | Routes to | Backend says |
+|---|---|---|---|
+| 1 | inventory level for WIDGET-002 Copper Wire | `inventory_api` | 2,000 on hand, reorder at 3,000 → `needs_reorder: true`; the agent surfaces this unprompted |
+| 2 | status of SHIP-102 | `shipping_api` | delayed, weather disruption, new ETA March 18 |
+| 3 | all suppliers and lead times | `supplier_api` | three suppliers with ratings, lead times, minimum orders |
+| 4 | quality inspection for WIDGET-002 | `quality_inspection_api` | **FAIL**, 8% defect rate, "insulation thickness below spec" |
+
+Query 1 is a small illustration of why the agent earns its place even over trivial Lambdas: the backend
+returns a flag, and the agent turns it into "stock is below the reorder point" in prose, with no
+templating code. Query 4 is the one the narration builds to — and it works, because the tool's
+description was in the prompt. The routing is **semantic**: the agent matched "quality inspection" in the
+query to "quality inspection results" in the tool description. It did not match on the function name.
+
+## Step 5: the real AgentCore Gateway
+
+The last section replaces the Python class with the managed service. Three calls, in order:
+
+### `create_gateway`
+
+``` Python
+gw = agentcore.create_gateway(
+    name=name,                                  # derived from the CloudFormation stack UUID
+    roleArn=role_arn,                           # the lesson-11-demo-agentcore-role
+    protocolType="MCP",
+    authorizerType="NONE",                      # ← see below
+    protocolConfiguration={"mcp": {"instructions": instructions, "searchType": "SEMANTIC"}},
+)
+```
+
+This provisions a **managed HTTPS MCP endpoint** — a URL that any MCP-compatible client can connect to
+and call `list_tools` / `tool_call` against. The name is derived from the stack's UUID so every learner
+in a shared account gets a distinct gateway; a `ConflictException` on rerun is caught and the existing
+gateway is looked up by name and reused. The function then **polls `get_gateway` until `status ==
+"READY"`** — provisioning is asynchronous, same as CloudFormation, and registering targets against a
+gateway that isn't ready fails.
+
+`searchType: "SEMANTIC"` is the real version of what the demo's prompt-matching simulated: the gateway
+itself can rank tools by relevance to a query, so a client with hundreds of registered tools doesn't have
+to receive all of them.
+
+### `create_gateway_target`, once per Lambda
+
+``` Python
+agentcore.create_gateway_target(
+    gatewayIdentifier=gateway_id,
+    name=t["name"],
+    description=t["description"],
+    targetConfiguration={"mcp": {"lambda": {
+        "lambdaArn": lambda_arn,
+        "toolSchema": {"inlinePayload": [{
+            "name": t["tool_name"],
+            "description": t["tool_description"],
+            "inputSchema": {"type": "object", "properties": {t["param_name"]: {...}}},
+        }]},
+    }}},
+)
+```
+
+This is `register_target` for real, and the difference from the Python version is the **`toolSchema`**.
+The local class stored a name and a description; the managed gateway stores a full JSON Schema for the
+tool's inputs — the name the model will call, the parameter names and types, the description. That
+schema is what an MCP client receives from `list_tools`, and it's what would let a *real* dynamic client
+build a callable without a hand-written `@tool` shim. The production target carries exactly the
+information the local simulation left static.
+
+### `authorizerType="NONE"` — the production gateway is unauthenticated
+
+This is the setting to stop on. `NONE` means the MCP endpoint accepts requests from anyone who has the
+URL. No IAM signing, no OAuth, no API key. The gateway *is* the "centralized auth" chokepoint the module
+promised — and it's configured with no auth at all.
+
+For a lab in a throwaway account with mock data, that's a reasonable simplification. For anything else,
+it's a public endpoint that can invoke your Lambdas. The alternatives the API offers are
+`CUSTOM_JWT` (bring an OIDC/OAuth issuer) and `AWS_IAM` (SigV4-signed requests). The prior course's
+Gateway lab made the same `NONE` choice and noted it the same way: the first thing to change before this
+touches real data.
+
+> **Note:** the Gateway role being scoped to `lesson-11-demo-*` Lambdas limits the *blast radius* of an
+> unauthenticated gateway — a caller can only reach these four functions — but it doesn't make the
+> endpoint private. Role scoping is authorisation of what the gateway may do; `authorizerType` is
+> authentication of who may ask it. The lab has the first and not the second.
+
+## What the gateway buys, honestly stated
+
+| Claim | Holds in the demo? |
+|---|---|
+| **One place for observability** — every tool call logged regardless of backend | **Yes.** `invoke_tool` is the sole boto3 call site; the invocation log is complete |
+| **One place for auth** — the gateway is the credential boundary | **In IAM, yes** — the gateway role is scoped. **At the endpoint, no** — `authorizerType="NONE"` |
+| **Add a tool without touching the agent** | **Prompt: yes. Callables: no.** Four `@tool` shims and a hardcoded list; a fifth target would be described but not callable |
+| **Tools discovered at runtime** | **Descriptions, yes.** The binding is static Strands tools, same as every prior module |
+| **Tool added mid-run with no code change** | **No.** Registered before query 1; `inspect_quality` is agent code written in advance |
+| **Semantic routing by description, not name** | **Yes.** Query 4 found the quality tool by matching its description |
+
+The genuine, durable value is the first row and the last: a single invocation chokepoint, and routing by
+description rather than by hardcoded dispatch. The "dynamic" framing is where the demo overstates — it
+would need the agent to build tools from the gateway's schema, which is what the production MCP path
+enables and the local simulation doesn't exercise.
+
+## Four things to carry forward
+
+1. **A gateway is a chokepoint, and the chokepoint is the value.** One `invoke_tool`, one log, one IAM
+   role. Whatever else the pattern promises, that part is real and it's enough to justify the layer.
+2. **"Dynamic" has to reach the callable, not just the prompt.** A system prompt that lists five tools
+   over an agent that has four is worse than a static prompt — the model will try to call something that
+   doesn't exist. Either bind tools from the gateway's `list_tools` schema, or keep the list and the shims
+   in sync by construction.
+3. **Check the order of operations before believing "added at runtime."** Registering before the first
+   query and calling it dynamic is the Module 6 recovery pattern again. Move the registration below
+   query 3 and leave the shim out, and you'd find out whether the claim is true.
+4. **`authorizerType="NONE"` is a public endpoint.** Fine for a lab; the first line to change for
+   anything real. Role scoping bounds what the gateway can do, not who can ask.
+
+## Key terms
+
+- **Gateway pattern** — tools live in a central registry outside the agent; the agent discovers and
+  invokes them through the gateway rather than binding them at build time.
+- **Register / discover / invoke** — the three gateway operations; in AgentCore terms,
+  `create_gateway_target`, MCP `list_tools`, MCP `tool_call`.
+- **Gateway target** — one registered backend (here, a Lambda) with a name, description, and tool
+  schema.
+- **MCP (Model Context Protocol)** — the protocol the managed gateway speaks; any MCP client can list
+  and call its tools over HTTPS.
+- **Tool schema (`inlinePayload`)** — the JSON Schema describing a tool's name, description, and
+  parameters, served to clients by the gateway. The information a client needs to call a tool without a
+  hand-written shim.
+- **Semantic search (`searchType: SEMANTIC`)** — the gateway ranking registered tools by relevance to a
+  query, so clients get the relevant few rather than all.
+- **`authorizerType`** — who may call the gateway endpoint: `NONE` (anyone), `CUSTOM_JWT` (OAuth/OIDC),
+  or `AWS_IAM` (SigV4). The lab uses `NONE`.
+- **Invocation log** — the gateway's record of every tool call; the concrete form of "centralized
+  observability."
