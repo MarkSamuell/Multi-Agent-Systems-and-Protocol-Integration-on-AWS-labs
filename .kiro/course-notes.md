@@ -5078,3 +5078,177 @@ enables and the local simulation doesn't exercise.
   reach it.
 - **Invocation log** — the gateway's record of every tool call; the concrete form of "centralized
   observability."
+
+## The exercise: an analytics gateway — and the ordering the demo got wrong, done right
+
+Exercise files: `lab_11/analytics_gateway.py`, `lab_11/stack.yaml`, `lab_11/deploy_stack.py`. Same
+architecture as the demo — `LambdaGateway`, four `@tool` shims, Nova Lite at 0.1, a Step 5 that creates
+the real Gateway — applied to weather, currency, news, and stock prices. Three corrections to the lesson
+text first, then the one thing the exercise does better than the demo.
+
+### Three things the lesson text gets wrong
+
+**"The stack we deployed during the demo already includes the four Lambda functions this exercise
+uses."** It doesn't. `lab_11/stack.yaml` is a separate stack with `ProjectName: lesson-11-exercise`,
+creating its own four Lambdas (`lesson-11-exercise-{weather, currency, news, stock-price}`) and its own
+roles. The demo's stack is `lesson-11-demo` with supply-chain Lambdas. Two stacks, eight Lambdas, two
+Gateways. Run `lab_11/deploy_stack.py` for the exercise; the demo's deploy won't create these.
+
+**"Two AWS Lambda functions and a REST API."** The closing text, the key-takeaway print, and the
+`news_api` target name all say one backend is a REST API. **All four are Lambda functions.** Every
+target's `function_name` is a `*_FUNCTION` constant; `invoke_tool` calls `lambda_client.invoke` for all
+of them; there is no `requests`, no HTTP client, no URL anywhere in the file. `news_api` is a *name*. The
+"mixed backends" claim — that the gateway abstracts Lambda-vs-REST so the agent can't tell — isn't
+exercised, because there's nothing but Lambda to abstract. The `target_type` field exists and is always
+`"lambda"`.
+
+**Model ID.** As with Module 10, the written snippets elide the model; the file uses
+`us.amazon.nova-lite-v1:0`, consistent with the course.
+
+### What the exercise does better: the registration really is after the queries
+
+This is the fix for the demo's biggest overstatement. `main()`, in order:
+
+``` Python
+gateway.register_target("weather_lambda", ...)
+gateway.register_target("currency_lambda", ...)
+gateway.register_target("news_api", ...)                # three targets
+
+for test in TEST_QUERIES:                                # ← THREE queries run HERE
+    run_agent_with_retry(lambda: build_analytics_agent(gateway), test["query"])
+
+# ... invocation log prints ...
+
+print("EXTENSION: Adding 4th tool dynamically")
+gateway.register_target("stock_price", ...)              # ← registered AFTER the three queries
+
+run_agent_with_retry(lambda: build_analytics_agent(gateway),
+                     "What is the current stock price of AMZN?")   # ← fourth query
+```
+
+Three queries run against a three-target gateway. *Then* `stock_price` is registered. *Then* a fresh
+agent is built — `discover_tools()` now returns four — and the fourth query runs. The system prompt for
+that agent describes four tools where the previous three agents' prompts described three, and nobody
+edited a prompt string. **This is the sequence the demo's narration described and the demo's code didn't
+perform.** The exercise performs it.
+
+### The narration is honest about the shim
+
+The demo narration said the quality tool was "added with no code changes." The exercise narration says
+something more careful, and it's worth quoting because it's the accurate version of the pattern:
+
+> *"We declare the stock price wrapper up front, even though we won't register that target on the gateway
+> until later. That separation is intentional. Declaring a `@tool` wrapper is cheap and lives in this file.
+> Registering a target is what actually turns the tool on, and it lives on the gateway. If the wrapper
+> exists but the target isn't registered yet, `invoke_tool` just returns an error."*
+
+So the exercise owns the thing the demo glossed: **the `@tool` shim is code, written in advance; the
+registration is the switch that turns it on.** "No code changes" means *no changes between query 3 and
+query 4* — the shim was already there. That's a real and useful separation (declare cheaply, activate
+when the backend is ready), but it's two steps, and the exercise says so. The Strands binding is still
+static; the exercise just stops pretending otherwise.
+
+What *would* happen if `stock_price` were called before registration: `invoke_tool` looks up
+`self.targets["stock_price"]`, finds nothing, and returns an error dict. The agent would see a tool in its
+`tools=[...]` list that its system prompt doesn't mention (because `discover_tools()` didn't return it) —
+so a well-behaved model wouldn't call it, and if it did, it'd get a clean failure rather than a crash.
+That's the right behaviour for a declared-but-inactive tool.
+
+### Two contracts the shims have to honour
+
+The narration draws out something the demo didn't: each shim encodes **two agreements** with the other
+side, and both have to be exact:
+
+``` Python
+@tool
+def get_weather(city: str) -> str:
+    return json.dumps(gateway.invoke_tool("weather_lambda", {"city": city}))
+    #                                     ^^^^^^^^^^^^^^^^   ^^^^^^^^^^^^^^
+    #                                     1. target name     2. payload keys
+```
+
+1. **The target name string** — `"weather_lambda"` — must match what `register_target` was called with.
+   A typo means `invoke_tool` can't find the target. This is the "Mismatched tool names" mistake in the
+   module's list.
+2. **The payload keys** — `{"city": ...}`, `{"amount", "from", "to"}` for currency, `{"topic"}` for news
+   — must match what the Lambda's `handler(event, context)` reads out of `event`. Change the Lambda's
+   input shape and the shim breaks.
+
+That second contract is the seam the gateway pattern *doesn't* abstract. The gateway routes by name; it
+doesn't translate payloads. The agent-side shim and the Lambda-side handler have to agree on the
+parameter schema directly. In the production Gateway that agreement is the `toolSchema` on the target —
+which is why it's there: it's the contract, written down once where both sides can read it.
+
+### The description is the routing key
+
+Query 3 — *"What are the latest AI news headlines?"* — routes to `news_api`. The narration points out
+that it routes correctly *even though the target name contains "api" and the Lambda is named
+`*-news`* — nothing about the names matches the query. What matches is the description: *"Get latest
+news headlines by topic including AI, finance, and technology."* The agent read that sentence and
+matched the query's meaning to it.
+
+The narration's instruction is the right one: **write descriptions in plain, complete English, because
+the description is not a comment — it's the text the model reads when choosing a tool.** A terse
+description like `"news"` would route worse than a sentence. This is the same lesson as Module 1's
+tool docstrings, now with the description living in the registry instead of in the function.
+
+### Semantic routing and `temperature=0.1`
+
+The narration explains the temperature choice more clearly than the demo did: *"A low temperature means
+the model gives the same answer every time. Higher would make it pick different tools for the same
+question, which is exactly the bug we want to avoid."* Tool selection is a classification problem, not a
+generation problem. You want "is it raining in Paris?" to hit `weather_lambda` every single time, not
+`weather_lambda` 95% of the time and `news_api` the other 5%. Near-zero temperature is what makes
+routing predictable enough to trust.
+
+### The four queries
+
+| # | Query | Routes to | Backend returns |
+|---|---|---|---|
+| 1 | weather in Tokyo | `weather_lambda` | mock conditions for Tokyo |
+| 2 | convert $500 to euros | `currency_lambda` | hardcoded USD→EUR at 0.92 → €460 |
+| 3 | latest AI news headlines | `news_api` | mock headlines; **routed by description, not name** |
+| — | *(stock_price registered here)* | | |
+| 4 | current stock price of AMZN | `stock_price` | mock price; **the tool that didn't exist for queries 1–3** |
+
+The invocation log at the end shows all four tools, all `ok`. Query 4's entry is the proof: a tool
+called successfully by an agent whose predecessors had never heard of it.
+
+### Step 5: same Gateway creation, different targets
+
+Identical to the demo's Step 5 — `create_gateway` with `protocolType="MCP"`, `authorizerType="NONE"`,
+`searchType="SEMANTIC"`, name from the stack UUID, `ConflictException` caught and reused — registering
+the four analytics targets instead of the supply-chain ones. Same `authorizerType="NONE"` caveat: a live
+unauthenticated MCP endpoint. Same teardown: targets, gateway, stack, log groups.
+
+## Common mistakes the module names — checked
+
+| Named | What the code does |
+|---|---|
+| **Mismatched tool names** — `register_target` name must equal the `invoke_tool` string | All four match. The narration explains *why* this is a contract, not just a thing to get right |
+| **Returning unformatted objects** — serialise to string before returning to the agent | Every shim returns `json.dumps(...)`. A raw dict would confuse the model |
+| **Hardcoding prompts** — loop over `discover_tools()` instead | The prompt is built from `discover_tools()`. **And the exercise is the first lab where this actually matters**, because a tool is registered between agent builds |
+
+## Three things to carry forward from the exercise
+
+1. **Declare the shim, register the target — two steps, and say so.** The exercise names the separation
+   the demo glossed. "No code changes" means no changes *between* queries; the wrapper was written in
+   advance. That's still useful — activate a tool when its backend is ready — but it's not magic.
+2. **The gateway routes by name; it doesn't translate payloads.** The agent-side shim and the backend
+   handler must agree on parameter names directly. The production `toolSchema` is that agreement made
+   explicit; the local simulation leaves it implicit and fragile.
+3. **Verify "mixed backends" by looking for a second transport.** Four `lambda_client.invoke` calls is
+   four Lambdas, whatever the targets are named. A gateway that abstracts Lambda-vs-REST has to have a
+   REST path to abstract.
+
+## Key terms
+
+- **Declare vs register** — writing a `@tool` wrapper (cheap, in agent code) vs adding its target to the
+  gateway (the switch that activates it). Two separate steps.
+- **Target name contract** — the string in `invoke_tool` must equal the string in `register_target`.
+- **Payload contract** — the keys the shim sends must equal the keys the backend's handler reads. The
+  gateway doesn't translate between them.
+- **Tool description as routing key** — the plain-English description is what the model matches a query
+  against; it is the routing logic, not documentation of it.
+- **Semantic routing** — the agent selects a tool by the *meaning* of the query matched against tool
+  descriptions, not by hardcoded dispatch or name matching. Needs low temperature to be predictable.
