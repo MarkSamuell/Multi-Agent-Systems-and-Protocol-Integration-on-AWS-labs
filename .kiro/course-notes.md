@@ -4286,8 +4286,8 @@ Two alarms with **different kinds of action**, and the distinction is the lesson
 That's Module 9's kill switch, now triggered by a CloudWatch alarm instead of an in-process counter,
 which makes it fleet-wide. P99 latency over 10s is *ambiguous* — could be load, could be a slow
 dependency, could be fine — so it drives a **human**: page the on-call. The narration's line is
-exactly right: ***"monitoring without alarms is just watching; alarms without automation are just
-notifications."* Automate the clear-cut case, escalate the judgment call.**
+exactly right: *"monitoring without alarms is just watching; alarms without automation are just
+notifications."* Automate the clear-cut case, escalate the judgment call.
 
 ### What P99 means, and why it's the number to alarm on
 

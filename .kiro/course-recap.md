@@ -529,3 +529,142 @@ orchestrators (custom routers, sagas, parallel RAG) are non-standard loop shapes
 | Lambda | per-invocation | yes | log groups `/aws/lambda/*` are **not** stack-managed |
 | CloudWatch custom metrics | per metric/month | no | cannot delete; expire after ~15 months |
 | IAM roles | $0 | yes | — |
+
+---
+
+## Resources
+
+Every link that appeared during the course — the ones the course material cited and the ones used to
+verify its claims against primary sources. Grouped by what each is for, not by module.
+
+### Strands Agents SDK (the agent framework)
+
+- **GitHub repo** — https://github.com/strands-agents/sdk-python
+  The `@tool` decorator, `Agent` class, `BedrockModel`. Course key resource for Module 1.
+- **Hooks user guide** — https://strandsagents.com/docs/user-guide/concepts/agents/hooks/
+  `HookProvider`, `HookRegistry`, the full event table (`AgentInitializedEvent`, `MessageAddedEvent`,
+  `BeforeModelCallEvent`, …). Used to verify hook semantics in the prior course; the same mechanics
+  underpin AgentCore Memory integration.
+- **Hooks API reference** — https://strandsagents.com/docs/api/python/strands.hooks.events/
+  Exact event dataclass definitions.
+
+### Amazon Bedrock AgentCore (the platform)
+
+- **Developer guide root** — https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/
+  Course key resource for Module 1. Start here for any AgentCore primitive.
+- **Harness overview** — https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/harness.html
+  What the managed harness is; "configuration, no code."
+- **Harness vs Runtime** — https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/harness-vs-runtime.html
+  The feature-by-feature comparison grid. The source for the harness/Runtime table in this recap.
+- **Harness memory** — https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/harness-memory.html
+  `actorId` + `sessionId` scoping; namespace template variables.
+- **Memory — built-in strategies** — https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/long-term-configuring-built-in-strategies.html
+  `UserPreferenceMemoryStrategy`, semantic, summary, episodic.
+- **Memory — user preference strategy** — https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/user-preference-memory-strategy.html
+- **Memory — namespaces** — https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/specify-long-term-memory-organization.html
+  `{actorId}`, `{sessionId}`, `{memoryStrategyId}` template variables; namespace = retrieval scope.
+- **Memory — organization** — https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/memory-organization.html
+- **Memory — saving and retrieving insights** — https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/long-term-saving-and-retrieving-insights.html
+  Confirms long-term extraction is triggered by `create_event` and runs asynchronously.
+- **Memory — customer support scenario** — https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/memory-customer-scenario.html
+  End-to-end worked example with CLI and SDK code.
+- **Memory — Strands integration** — https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/strands-sdk-memory.html
+- **Memory — Python SDK** — https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/agentcore-sdk-memory.html
+- **Memory — AWS SDK (boto3)** — https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/aws-sdk-memory.html
+- **Memory — create a memory store** — https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/memory-create-a-memory-store.html
+  "If you do not define any strategy, only short-term memory containing raw events are stored."
+- **Memory — create an event** — https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/short-term-create-event.html
+- **Memory — get started** — https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/memory-get-started.html
+- **Gateway** — https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway.html
+  Course key resource for Module 11. `create_gateway`, targets, `authorizerType`.
+- **CLI — get started** — https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-get-started-cli.html
+- **AgentCore CLI (Node)** — https://github.com/aws/agentcore-cli
+  Course key resource for Module 10. Successor to the Python starter toolkit; **needs Node 20+**.
+- **Python SDK — Strands memory integration README** — https://github.com/aws/bedrock-agentcore-sdk-python/blob/main/src/bedrock_agentcore/memory/integrations/strands/README.md
+  `AgentCoreMemorySessionManager` examples.
+- **Agent toolkit — harness reference** — https://github.com/aws/agent-toolkit-for-aws/blob/main/skills/core-skills/amazon-bedrock/references/agentcore-harness.md
+- **CloudFormation `AWS::BedrockAgentCore::Harness`** — https://docs.aws.amazon.com/en_us/AWSCloudFormation/latest/TemplateReference/aws-resource-bedrockagentcore-harness.html
+- **AgentCore pricing** — https://aws.amazon.com/bedrock/agentcore/pricing/
+  Short-term memory $0.25/1k events; long-term $0.75/1k stored, $0.50/1k retrieved. No separate harness
+  charge. Source for every memory cost figure in the notes.
+- **Blog — AgentCore Memory: building context-aware agents** — https://aws.amazon.com/blogs/machine-learning/amazon-bedrock-agentcore-memory-building-context-aware-agents/
+  Conversational vs blob events; "only conversational events feed long-term extraction" (unverified
+  elsewhere).
+- **Blog — AgentCore harness GA** — https://aws.amazon.com/jp/blogs/machine-learning/amazon-bedrock-agentcore-harness-is-now-generally-available-go-from-idea-to-production-grade-agent-in-minutes/
+- **Blog — lifecycle policies for AgentCore memory** — https://aws.amazon.com/blogs/machine-learning/designing-lifecycle-policies-for-agentcore-memory/
+- **What's New — harness GA** — https://aws.amazon.com/about-aws/whats-new/2026/06/amazon-bedrock-agentcore-harness-generally-available
+- **re:Post — getting started with harness** — https://repost.aws/articles/AR0nrnyysAQtukeC4QA_72nw/getting-started-with-amazon-bedrock-agentcore-harness
+
+### Amazon Bedrock Guardrails and evaluation (Module 9)
+
+- **Guardrails overview** — https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails.html
+  Course key resource. The six filter types; `ApplyGuardrail` API; versioning; prompt tagging.
+- **Guardrails parent page** — https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails-parent.html
+  Referenced in the demo's `apply_guardrail` docstring.
+- **LLM-as-a-judge on Bedrock** — https://aws.amazon.com/blogs/machine-learning/llm-as-a-judge-on-amazon-bedrock-model-evaluation/
+  Course key resource. The evaluation pattern the demo implements by hand.
+- **Circuit breaker pattern (AWS Prescriptive Guidance)** — https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/circuit-breaker.html
+  Course key resource. CLOSED → OPEN → HALF-OPEN; the *caller-protects-itself-from-callee* framing the
+  course inverts into a kill switch.
+- **Retry with backoff (AWS Prescriptive Guidance)** — https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/retry-backoff.md
+  Linked from the circuit-breaker page; the pattern `run_agent_with_retry` implements.
+- **Bedrock pricing** — https://aws.amazon.com/bedrock/pricing/
+  Referenced in every cost-estimation block. Re-derive before quoting.
+
+### Observability (Module 10)
+
+- **CloudWatch Application Monitoring** — https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-Application-Monitoring-Sections.html
+  Course key resource. Application Signals, X-Ray within CloudWatch.
+- **What is AWS X-Ray** — https://docs.aws.amazon.com/xray/latest/devguide/aws-xray.html
+  Service / SDK / daemon; the trace map. Source for the X-Ray explanation.
+- **X-Ray concepts** — https://docs.aws.amazon.com/xray/latest/devguide/xray-concepts.html
+  Segments, subsegments, traces, sampling, annotations vs metadata, tracing header.
+- **Well-Architected — Operational Excellence pillar** — https://docs.aws.amazon.com/wellarchitected/latest/operational-excellence-pillar/welcome.html
+  Course key resource. The vocabulary for deployment, observability, incident response.
+
+### Python concurrency (Module 3)
+
+- **`concurrent.futures`** — https://docs.python.org/3/library/concurrent.futures.html
+  Course key resource. `ThreadPoolExecutor`, `Future`, `as_completed`, the dict-of-futures example, the
+  deadlock warning, the `max_workers = min(32, cpu_count + 4)` default rationale.
+
+### Tool use (Module 1)
+
+- **Anthropic — tool use and agentic loops** — course key resource; linked as "Tool Use and Agentic
+  Loops" in the Module 1 materials (URL not captured in the pasted text — find under Anthropic's docs on
+  tool use).
+
+### Video
+
+- **Module 11 companion** — https://www.youtube.com/watch?v=KLtiWflSsKA
+  Course key resource for the gateway pattern.
+
+### Prior course (same stack, verified against a live account)
+
+The sibling repo `../Building-Agents-with-Amazon-Bedrock-AgentCore-and-Strands-SDK-Labs/.kiro/` holds:
+
+- `context.md` — credential routing, the CodeBuild block in the Vocareum account, direct-code-deploy as
+  the working route, Application Signals denied for `voclabs`, the `get_last_k_turns` newest-first
+  finding, every resource created and torn down with measured cost.
+- `course-notes.md` — the finished notes for course 1: AgentCore fundamentals, deployment, memory.
+
+And `../Customer-Support-Chatbot-with-Amazon-Bedrock-Flows/.kiro/`:
+
+- `agentcore-api-reference.md` — verified AgentCore API shapes and traps.
+- `cost_report.md` — what prior AgentCore work actually cost, from Cost Explorer.
+
+### Third-party explainers encountered (not authoritative; useful framing)
+
+- TrueFoundry — https://www.truefoundry.com/blog/agentcore-harness
+- AWS Fundamentals — https://awsfundamentals.com/blog/bedrock-agentcore-harness
+- CloudOptimo — https://cloudoptimo.com/blog/amazon-bedrock-agentcore-build-deploy-and-scale-ai-agents/
+- Claudio Santos — https://claudiosantos.hashnode.dev/amazon-bedrock-agentcore-harness-a-configuration-driven-path-to-production-ai-agents
+- Snowplow — https://docs.snowplow.io/tutorials/signals-agentic-accelerator/add-memory/
+  (`{actorId}` namespace substitution example)
+- Gist — https://gist.github.com/yike5460/87399cb01d36ecd9c9e253323b68c977
+  (basic memory create/store/retrieve script)
+- Stack Overflow — VS Code Jupyter kernel environment variables:
+  https://stackoverflow.com/questions/75522913/ ·
+  https://stackoverflow.com/questions/78414216/ ·
+  https://github.com/microsoft/vscode-jupyter/issues/9691
+  (`python.envFile` is not honored by notebook kernels — only a root `.env`)
