@@ -5066,5 +5066,15 @@ enables and the local simulation doesn't exercise.
   query, so clients get the relevant few rather than all.
 - **`authorizerType`** — who may call the gateway endpoint: `NONE` (anyone), `CUSTOM_JWT` (OAuth/OIDC),
   or `AWS_IAM` (SigV4). The lab uses `NONE`.
+- **SigV4 (AWS Signature Version 4)** — how every AWS API request proves who sent it, and the mechanism
+  behind `authorizerType: AWS_IAM`. The caller never sends its secret key. It hashes the request (method,
+  URL, headers, body, timestamp, region, service), derives a signing key from the secret plus the
+  date/region/service, HMAC-SHA256s the hash, and puts the result in the `Authorization` header with its
+  public access-key ID. AWS looks up the secret for that ID, recomputes, and compares. Three consequences:
+  the secret stays on the client; a tampered request fails to verify; and because the timestamp is signed
+  and requests older than ~15 minutes are rejected, a captured request can't be replayed. boto3 does all
+  of this on every call you've made in this course — `AWS_IAM` on the Gateway just extends it to the MCP
+  endpoint, so only a caller with valid AWS credentials *and* an IAM policy permitting the invoke can
+  reach it.
 - **Invocation log** — the gateway's record of every tool call; the concrete form of "centralized
   observability."
